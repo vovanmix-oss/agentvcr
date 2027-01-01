@@ -1,0 +1,34 @@
+name: 'AgentVCR Cassette Secret & Hygiene Gate'
+description: 'Audit committed .agentvcr.json cassettes in CI for leaked API keys, schema corruption, or stale entries.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'film'
+  color: 'purple'
+
+inputs:
+  cassettes-dir:
+    description: 'Directory containing .agentvcr.json cassette files'
+    required: false
+    default: 'cassettes'
+  fail-on-secrets:
+    description: 'Exit with code 1 if any unredacted secret or API key is detected inside a cassette'
+    required: false
+    default: 'true'
+  max-age-days:
+    description: 'Optional maximum cassette age in days before warning/failing (0 disables)'
+    required: false
+    default: '0'
+
+runs:
+  using: 'composite'
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        INPUT_DIR: ${{ inputs.cassettes-dir }}
+        INPUT_SECRETS: ${{ inputs.fail-on-secrets }}
+        INPUT_AGE: ${{ inputs.max-age-days }}
+      run: |
+        ARGS=(verify "$INPUT_DIR" --max-age-days "$INPUT_AGE")
+        if [ "$INPUT_SECRETS" = "true" ]; then ARGS+=(--fail-on-secrets); fi
+        node "${{ github.action_path }}/action/cli.mjs" "${ARGS[@]}"
