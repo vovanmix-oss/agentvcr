@@ -81,10 +81,26 @@ Automatically blocks `CVE-2026-19897` path-traversal `_recordingName` payloads, 
 ### 5. GitHub Action Secret & Hygiene Gate
 
 ```yaml
-- uses: vovanmix-oss/agentvcr@v0
+- uses: vovanmix-oss/agentvcr@v1
   with:
     cassettes-dir: cassettes
     fail-on-secrets: 'true'
+```
+
+## Real-World Multi-Process Verification (`npm run test:e2e`)
+
+Every commit executes `scripts/real-scenarios-e2e.mjs` and `python/tests/test_agentvcr_py.py` across 8 live multi-process scenarios:
+1. Dual CommonJS `require()` and ESM SDK export parity.
+2. Live 2-turn streaming Anthropic SSE (`fetch`) + OpenAI SSE (`node:http.request`) recording, server shutdown, cross-TCP-chunk secret scrubbing, and offline replay under drifted tool-call IDs and timestamps.
+3. Live child-process MCP `2025-11-25` `stdio` server recording, server deletion, and standalone `agentvcr mcp-replay` subprocess verification.
+4. Language-agnostic `AgentVcrProxyServer` recording and replaying chunked SSE for a real Python 3 client process.
+5. `Netflix/pollyjs` `.har` directory migration + live `CVE-2026-19897` path-traversal exploit blocking.
+6. Secret-leak gating via the bundled GitHub Action (`action/cli.mjs verify --fail-on-secrets`).
+7. Pinpoint JSON-path drift diff diagnostics and standalone HTML timeline export.
+8. MCP `2025-11-25` Streamable HTTP `Mcp-Session-Id` remapping and cross-language Node -> Python `.agentvcr.json` v1 cassette replay.
+
+```bash
+npm run build && npm run test:e2e && npm run test:py
 ```
 
 ## License

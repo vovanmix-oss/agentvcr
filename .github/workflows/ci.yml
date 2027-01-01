@@ -13,11 +13,16 @@ jobs:
         node-version: ['20', '22']
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - run: pip install pytest
       - run: npm install --no-save
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - run: npm run test:py
       - run: npm run test:e2e

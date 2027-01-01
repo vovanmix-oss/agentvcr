@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentvcr"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-language Streaming SSE, Multi-Provider LLM Semantic Canonicalizer & MCP 2025-11-25 VCR sharing .agentvcr.json v1 cassettes across Python and TypeScript."
 readme = "README.md"
 license = { text = "MIT" }
