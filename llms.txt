@@ -1,0 +1,19 @@
+# agentvcr
+
+Deterministic Streaming SSE, Multi-Provider LLM Semantic Canonicalizer, MCP 2025-11-25 (stdio & Streamable HTTP) VCR, and Polly.JS HAR migrator for Node.js, Vitest, and Jest.
+
+## Install
+`npm install agentvcr`
+
+## CLI
+- `agentvcr verify <cassettes-dir> [--fail-on-secrets] [--json]` — Verify cassette integrity and scan for leaked secrets.
+- `agentvcr diff <left.json> <right.json> [--json]` — Semantic diff between two recorded LLM/MCP cassettes.
+- `agentvcr timeline <cassette.json> -o <out.html>` — Render interactive HTML timeline.
+- `agentvcr proxy --cassette <file> --mode record|replay|auto [--port <p>]` — Start HTTP/SSE VCR proxy.
+- `agentvcr mcp-replay --cassette <file>` — Replay MCP stdio JSON-RPC cassette.
+- `agentvcr migrate-polly <har-or-dir> -o <out>` — Migrate Polly.JS HAR recordings safely.
+
+## Key Exports (`import { ... } from 'agentvcr'`)
+- `AgentVcrProxyServer`, `loadCassetteFile`, `verifyCassetteDirectory`
+- `compareCassettes`, `formatCassetteComparisonMarkdown`, `renderCassetteHtmlTimeline`
+- `runMcpStdioReplayServer`, `migratePollyHarFile`, `migratePollyDirectory`
