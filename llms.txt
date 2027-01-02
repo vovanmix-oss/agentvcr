@@ -1,19 +1,28 @@
 # agentvcr
 
-Deterministic Streaming SSE, Multi-Provider LLM Semantic Canonicalizer, MCP 2025-11-25 (stdio & Streamable HTTP) VCR, and Polly.JS HAR migrator for Node.js, Vitest, and Jest.
+Deterministic Streaming SSE, Multi-Provider LLM Semantic Canonicalizer, MCP 2025-11-25 (`stdio` & Streamable HTTP) VCR, and `CVE-2026-19897`-safe Polly.JS HAR migrator for Node.js, Vitest, Jest, and Python (`agentvcr` sharing `.agentvcr.json` v1 cassettes byte-for-byte).
 
 ## Install
-`npm install agentvcr`
+- Node / TypeScript (ESM + CommonJS, zero runtime dependencies): `npm install -D agentvcr`
+- Python (`>=3.10`, zero runtime dependencies): `pip install agentvcr`
 
-## CLI
-- `agentvcr verify <cassettes-dir> [--fail-on-secrets] [--json]` — Verify cassette integrity and scan for leaked secrets.
-- `agentvcr diff <left.json> <right.json> [--json]` — Semantic diff between two recorded LLM/MCP cassettes.
-- `agentvcr timeline <cassette.json> -o <out.html>` — Render interactive HTML timeline.
-- `agentvcr proxy --cassette <file> --mode record|replay|auto [--port <p>]` — Start HTTP/SSE VCR proxy.
-- `agentvcr mcp-replay --cassette <file>` — Replay MCP stdio JSON-RPC cassette.
-- `agentvcr migrate-polly <har-or-dir> -o <out>` — Migrate Polly.JS HAR recordings safely.
+## CLI (`agentvcr`)
+- `agentvcr verify <cassettes-dir> [--fail-on-secrets[=true|false]|--no-fail-on-secrets] [--max-age-days <n>] [--json]` — Verify cassette integrity and scan all HTTP/SSE/MCP surfaces for leaked secrets.
+- `agentvcr diff <base.agentvcr.json> <head.agentvcr.json> [--json]` — Semantic diff between two recorded LLM/MCP cassettes.
+- `agentvcr inspect <cassette.agentvcr.json> [--html <out.html>] [--json]` — Inspect cassette or export offline interactive HTML timeline.
+- `agentvcr timeline <cassette.agentvcr.json> [-o|--out <out.html>] [--json]` — Export interactive HTML timeline directly.
+- `agentvcr proxy --target <https://api.openai.com> --cassette <file.agentvcr.json> [--mode auto|record|replay] [--port 8787] [--realtime]` — Start language-agnostic HTTP/SSE VCR reverse proxy.
+- `agentvcr mcp-replay --cassette <file.agentvcr.json>` — Standalone MCP `2025-11-25` `stdio` JSON-RPC replay server.
+- `agentvcr migrate-polly <har-or-dir> [-o|--out <cassettes-dir>] [--json]` — Migrate Polly.JS `.har` recordings safely with path-traversal blocking and secret redaction.
+- Exit codes: `0` success/passed, `1` verification failure (leaked secrets, schema errors, or stale files), `2` usage or runtime error.
 
 ## Key Exports (`import { ... } from 'agentvcr'`)
-- `AgentVcrProxyServer`, `loadCassetteFile`, `verifyCassetteDirectory`
+- `withVcr`, `createVcrSuite`, `AgentVcrSession`, `AgentVcrProxyServer`, `verifyCassetteDirectory`
+- `McpStdioVcr`, `McpStreamableHttpVcr`, `runMcpStdioReplayServer`, `computeMcpParamsHash`
+- `computeRequestFingerprint`, `canonicalizeUrl`, `detectLlmDialect`, `explainClosestMatchDrift`, `formatDriftErrorMessage`
+- `CassetteScrubber`, `auditCassetteForSecrets`, `resolveSafeCassettePath`, `sanitizeRecordingSlug`
 - `compareCassettes`, `formatCassetteComparisonMarkdown`, `renderCassetteHtmlTimeline`
-- `runMcpStdioReplayServer`, `migratePollyHarFile`, `migratePollyDirectory`
+- `convertPollyHarObject`, `migratePollyHarFile`, `migratePollyDirectory`
+
+## Python SDK (`from agentvcr import use_cassette, AgentVcrCassette, compute_request_fingerprint`)
+- Shares `.agentvcr.json` v1 SHA-256 request fingerprints (`null`, float `1.0`->`1`, UTF-16 key/query ordering, `call_*`/`toolu_*` alpha-renaming) byte-for-byte with Node.js.

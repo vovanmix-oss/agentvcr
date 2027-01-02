@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentVcrSession, loadCassetteFile } from './http-interceptor.js';
 import {
@@ -86,7 +86,8 @@ function collectCassetteFiles(dirOrFile: string, acc: string[] = []): string[] {
   }
   for (const entry of readdirSync(dirOrFile)) {
     const full = join(dirOrFile, entry);
-    const est = statSync(full);
+    const est = lstatSync(full);
+    if (est.isSymbolicLink()) continue;
     if (est.isDirectory()) {
       collectCassetteFiles(full, acc);
     } else if (est.isFile() && entry.endsWith('.agentvcr.json')) {
@@ -98,7 +99,11 @@ function collectCassetteFiles(dirOrFile: string, acc: string[] = []): string[] {
 
 export function verifyCassetteDirectory(
   targetPath: string,
-  options?: { failOnSecrets?: boolean; maxAgeDays?: number },
+  options?: {
+    failOnSecrets?: boolean;
+    maxAgeDays?: number;
+    customSecretPatterns?: Array<{ name: string; regex: RegExp }>;
+  },
 ): CassetteVerifyReport {
   const files = collectCassetteFiles(targetPath);
   const secretFindings: CassetteVerifyReport['secretFindings'] = [];
@@ -116,7 +121,7 @@ export function verifyCassetteDirectory(
       totalHttpInteractions += cassette.httpInteractions.length;
       totalMcpExchanges += cassette.mcpExchanges.length;
 
-      const secrets = auditCassetteForSecrets(cassette, file);
+      const secrets = auditCassetteForSecrets(cassette, file, options?.customSecretPatterns);
       secretFindings.push(...secrets);
 
       if (maxAgeDays > 0 && cassette.updatedAt) {

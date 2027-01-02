@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync3, realpathSync as realpathSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { dirname as dirname4, resolve as resolve2 } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // src/cassette-diff.ts
 function summarizeResponseOutput(entry) {
@@ -344,10 +345,21 @@ var DEFAULT_IGNORED_JSON_PATHS = /* @__PURE__ */ new Set([
   "safetyIdentifier",
   "prompt_cache_key"
 ]);
+function defineSafeProp(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  });
+}
+function compareCodePointOrder(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 function detectLlmDialect(urlStr, parsedBody) {
   let pathname = urlStr;
   try {
-    pathname = new URL(urlStr).pathname;
+    pathname = new URL(urlStr, "http://agentvcr.local").pathname;
   } catch {
   }
   const lower = pathname.toLowerCase();
@@ -373,8 +385,10 @@ function canonicalizeUrl(rawUrl, options = {}) {
     ...DEFAULT_IGNORED_QUERY_PARAMS,
     ...(options.ignoreQueryParams ?? []).map((p) => p.toLowerCase())
   ]);
+  const trimmed = rawUrl.trim();
+  const isRelative = trimmed.startsWith("/");
   try {
-    const u = new URL(rawUrl);
+    const u = isRelative ? new URL(trimmed, "http://agentvcr.local") : new URL(trimmed);
     if (scope === "pathname-only") {
       return u.pathname;
     }
@@ -384,14 +398,20 @@ function canonicalizeUrl(rawUrl, options = {}) {
         pairs.push([k, v]);
       }
     }
-    pairs.sort((a, b) => a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]));
+    pairs.sort(
+      (a, b) => a[0] === b[0] ? compareCodePointOrder(a[1], b[1]) : compareCodePointOrder(a[0], b[0])
+    );
     const qs = pairs.length > 0 ? "?" + pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&") : "";
-    if (scope === "pathname-and-query") {
+    if (scope === "pathname-and-query" || isRelative) {
       return `${u.pathname}${qs}`;
     }
     return `${u.protocol}//${u.host.toLowerCase()}${u.pathname}${qs}`;
   } catch {
-    return rawUrl.trim();
+    if (scope === "pathname-only") {
+      const qIdx = trimmed.indexOf("?");
+      return qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    }
+    return trimmed;
   }
 }
 function applyVolatileTextPatterns(text, patterns) {
@@ -418,35 +438,41 @@ function alphaRenameToolCallIds(root) {
     const out = {};
     for (const [k, v] of Object.entries(rec)) {
       if ((k === "tool_call_id" || k === "tool_use_id" || k === "call_id") && typeof v === "string" && v.length > 0) {
-        out[k] = mapId(v);
+        defineSafeProp(out, k, mapId(v));
       } else if (k === "id" && typeof v === "string" && (rec.type === "tool_use" || rec.type === "function" || rec.type === "function_call" || v.startsWith("call_") || v.startsWith("toolu_"))) {
-        out[k] = mapId(v);
+        defineSafeProp(out, k, mapId(v));
       } else {
-        out[k] = transform(v);
+        defineSafeProp(out, k, transform(v));
       }
     }
     return out;
   };
   return transform(root);
 }
+function isIgnoredJsonPath(fullPath, key, ignoredPaths) {
+  if (ignoredPaths.has(fullPath)) return true;
+  if (ignoredPaths.has(`*.${key}`)) return true;
+  return false;
+}
 function stripAndSortJson(node, pathPrefix, ignoredPaths, volatilePatterns) {
   if (typeof node === "string") {
     return applyVolatileTextPatterns(node, volatilePatterns);
+  }
+  if (typeof node === "number") {
+    return Object.is(node, -0) ? 0 : node;
   }
   if (node === null || typeof node !== "object") {
     return node;
   }
   if (Array.isArray(node)) {
-    return node.map(
-      (item) => stripAndSortJson(item, pathPrefix, ignoredPaths, volatilePatterns)
-    );
+    return node.map((item) => stripAndSortJson(item, pathPrefix, ignoredPaths, volatilePatterns));
   }
   const rec = node;
-  const sortedKeys = Object.keys(rec).sort();
+  const sortedKeys = Object.keys(rec).sort(compareCodePointOrder);
   const out = {};
   for (const key of sortedKeys) {
     const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
-    if (ignoredPaths.has(fullPath) || ignoredPaths.has(key)) {
+    if (isIgnoredJsonPath(fullPath, key, ignoredPaths)) {
       continue;
     }
     if (!pathPrefix && key === "id" && rec.jsonrpc === "2.0") {
@@ -454,7 +480,7 @@ function stripAndSortJson(node, pathPrefix, ignoredPaths, volatilePatterns) {
     }
     const val = rec[key];
     if (val === void 0) continue;
-    out[key] = stripAndSortJson(val, fullPath, ignoredPaths, volatilePatterns);
+    defineSafeProp(out, key, stripAndSortJson(val, fullPath, ignoredPaths, volatilePatterns));
   }
   return out;
 }
@@ -479,13 +505,13 @@ function computeRequestFingerprint(input, options = {}) {
   const canonicalUrl = canonicalizeUrl(input.url, options);
   const canonicalHeaders = {};
   if (options.matchHeaders && options.matchHeaders.length > 0 && input.headers) {
-    const lowerMap = {};
+    const lowerMap = /* @__PURE__ */ Object.create(null);
     for (const [hk, hv] of Object.entries(input.headers)) {
       lowerMap[hk.toLowerCase()] = hv.trim();
     }
-    for (const wanted of [...options.matchHeaders].map((h) => h.toLowerCase()).sort()) {
+    for (const wanted of [...options.matchHeaders].map((h) => h.toLowerCase()).sort(compareCodePointOrder)) {
       if (lowerMap[wanted] !== void 0) {
-        canonicalHeaders[wanted] = lowerMap[wanted];
+        defineSafeProp(canonicalHeaders, wanted, lowerMap[wanted]);
       }
     }
   }
@@ -506,20 +532,12 @@ function computeRequestFingerprint(input, options = {}) {
     input.url,
     isJson ? parsedBody : void 0
   );
-  const ignoredPaths = /* @__PURE__ */ new Set([
-    ...DEFAULT_IGNORED_JSON_PATHS,
-    ...options.ignoreJsonPaths ?? []
-  ]);
+  const ignoredPaths = /* @__PURE__ */ new Set([...DEFAULT_IGNORED_JSON_PATHS, ...options.ignoreJsonPaths ?? []]);
   let canonicalBody = "";
   let canonicalBodyText = "";
   if (isJson) {
     const idNormalized = options.normalizeToolCallIds ?? true ? alphaRenameToolCallIds(parsedBody) : parsedBody;
-    canonicalBody = stripAndSortJson(
-      idNormalized,
-      "",
-      ignoredPaths,
-      options.volatileTextPatterns
-    );
+    canonicalBody = stripAndSortJson(idNormalized, "", ignoredPaths, options.volatileTextPatterns);
     canonicalBodyText = JSON.stringify(canonicalBody);
   } else if (typeof parsedBody === "string") {
     canonicalBody = parsedBody;
@@ -555,9 +573,7 @@ function collectJsonDiffs(expected, actual, pathStr, diffs, maxDiffs = 8) {
   }
   if (Array.isArray(expected) && Array.isArray(actual)) {
     if (expected.length !== actual.length) {
-      diffs.push(
-        `${pathStr || "body"}.length: recorded ${expected.length} != actual ${actual.length}`
-      );
+      diffs.push(`${pathStr || "body"}.length: recorded ${expected.length} != actual ${actual.length}`);
     }
     const len = Math.min(expected.length, actual.length);
     for (let i = 0; i < len; i++) {
@@ -568,12 +584,12 @@ function collectJsonDiffs(expected, actual, pathStr, diffs, maxDiffs = 8) {
   }
   const expObj = expected;
   const actObj = actual;
-  const allKeys = [.../* @__PURE__ */ new Set([...Object.keys(expObj), ...Object.keys(actObj)])].sort();
+  const allKeys = [.../* @__PURE__ */ new Set([...Object.keys(expObj), ...Object.keys(actObj)])].sort(compareCodePointOrder);
   for (const k of allKeys) {
     const subPath = pathStr ? `${pathStr}.${k}` : k;
-    if (!(k in expObj)) {
+    if (!Object.hasOwn(expObj, k)) {
       diffs.push(`${subPath}: added in live request (${JSON.stringify(actObj[k])?.slice(0, 60)})`);
-    } else if (!(k in actObj)) {
+    } else if (!Object.hasOwn(actObj, k)) {
       diffs.push(`${subPath}: missing in live request (recorded ${JSON.stringify(expObj[k])?.slice(0, 60)})`);
     } else {
       collectJsonDiffs(expObj[k], actObj[k], subPath, diffs, maxDiffs);
@@ -656,7 +672,7 @@ function formatDriftErrorMessage(liveFp, cassettePath, candidates) {
 }
 
 // src/security.ts
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
 var DEFAULT_SENSITIVE_HEADERS = /* @__PURE__ */ new Set([
   "authorization",
@@ -683,12 +699,62 @@ var DEFAULT_SENSITIVE_QUERY_PARAMS = /* @__PURE__ */ new Set([
   "x-amz-signature",
   "client_secret"
 ]);
-var SECRET_RULES = [
-  {
-    name: "PEM_PRIVATE_KEY",
-    placeholder: "<REDACTED:PEM_PRIVATE_KEY>",
-    regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g
-  },
+var UNAMBIGUOUS_JSON_SECRET_KEYS = /* @__PURE__ */ new Set([
+  ...DEFAULT_SENSITIVE_HEADERS,
+  "api_key",
+  "apikey",
+  "access_token",
+  "x-amz-signature",
+  "client_secret"
+]);
+var PEM_KEY_TYPES = ["RSA ", "EC ", "OPENSSH ", "DSA ", "ENCRYPTED ", ""];
+function replaceOrFindPemBlocks(text, onMatch) {
+  let cursor = 0;
+  let out = "";
+  const beginPrefix = "-----BEGIN ";
+  const privateSuffix = "PRIVATE KEY-----";
+  while (cursor < text.length) {
+    const bIdx = text.indexOf(beginPrefix, cursor);
+    if (bIdx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    out += text.slice(cursor, bIdx);
+    let matchedType = null;
+    for (const kt of PEM_KEY_TYPES) {
+      const candidateHeader = `${beginPrefix}${kt}${privateSuffix}`;
+      if (text.startsWith(candidateHeader, bIdx)) {
+        matchedType = kt;
+        break;
+      }
+    }
+    if (matchedType === null) {
+      out += beginPrefix;
+      cursor = bIdx + beginPrefix.length;
+      continue;
+    }
+    const headerLen = `${beginPrefix}${matchedType}${privateSuffix}`.length;
+    const footer = `-----END ${matchedType}${privateSuffix}`;
+    const nextBegin = text.indexOf(beginPrefix, bIdx + headerLen);
+    const fIdx = text.indexOf(footer, bIdx + headerLen);
+    if (fIdx === -1) {
+      out += text.slice(bIdx);
+      break;
+    }
+    if (nextBegin !== -1 && nextBegin < fIdx) {
+      out += text.slice(bIdx, nextBegin);
+      cursor = nextBegin;
+      continue;
+    }
+    const endPos = fIdx + footer.length;
+    const hit = text.slice(bIdx, endPos);
+    onMatch?.(hit);
+    out += "<REDACTED:PEM_PRIVATE_KEY>";
+    cursor = endPos;
+  }
+  return out;
+}
+var REGEX_SECRET_RULES = [
   {
     name: "ANTHROPIC_API_KEY",
     placeholder: "<REDACTED:ANTHROPIC_KEY>",
@@ -730,6 +796,17 @@ var SECRET_RULES = [
     regex: /\bBearer\s+(?!<REDACTED)[A-Za-z0-9._~+/=-]{16,}\b/gi
   }
 ];
+function isOutsideRelative(rel) {
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+function pathOrSymlinkExists(p) {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 function sanitizeRecordingSlug(rawName) {
   if (!rawName || typeof rawName !== "string") {
     throw new Error("Cassette recording name must be a non-empty string");
@@ -762,31 +839,35 @@ function resolveSafeCassettePath(targetPath, rootDir) {
   const resolvedRoot = resolve(rootDir);
   mkdirSync(resolvedRoot, { recursive: true });
   const realRoot = realpathSync(resolvedRoot);
-  if (isAbsolute(targetPath)) {
-    const normTarget = resolve(targetPath);
-    const rel = relative(realRoot, normTarget);
-    if (rel.startsWith("..") || isAbsolute(rel)) {
-      throw new Error(
-        `SecurityError (CVE-2026-19897 guard): Cassette path "${targetPath}" escapes root "${realRoot}"`
-      );
-    }
-    return normTarget;
-  }
-  const candidate = resolve(realRoot, normalize(targetPath));
+  const candidate = isAbsolute(targetPath) ? resolve(targetPath) : resolve(realRoot, normalize(targetPath));
   const relCandidate = relative(realRoot, candidate);
-  if (relCandidate === "" || relCandidate.startsWith(`..${sep}`) || relCandidate === ".." || isAbsolute(relCandidate)) {
+  if (relCandidate === "" || isOutsideRelative(relCandidate)) {
     throw new Error(
-      `SecurityError (CVE-2026-19897 guard): Relative cassette path "${targetPath}" escapes root "${realRoot}"`
+      `SecurityError (CVE-2026-19897 guard): Cassette path "${targetPath}" escapes root "${realRoot}"`
     );
   }
-  let ancestor = dirname(candidate);
-  while (!existsSync(ancestor) && ancestor !== dirname(ancestor)) {
-    ancestor = dirname(ancestor);
+  let probe = candidate;
+  while (!pathOrSymlinkExists(probe) && probe !== dirname(probe)) {
+    probe = dirname(probe);
   }
-  if (existsSync(ancestor)) {
-    const realAncestor = realpathSync(ancestor);
-    const relAnc = relative(realRoot, realAncestor);
-    if (relAnc.startsWith(`..${sep}`) || relAnc === ".." || isAbsolute(relAnc)) {
+  if (pathOrSymlinkExists(probe)) {
+    let realTarget;
+    try {
+      realTarget = realpathSync(probe);
+    } catch {
+      throw new Error(
+        `SecurityError (CVE-2026-19897 guard): Dangling symlink escape detected under "${targetPath}"`
+      );
+    }
+    const relReal = relative(realRoot, realTarget);
+    if (isOutsideRelative(relReal)) {
+      throw new Error(
+        `SecurityError (CVE-2026-19897 guard): Symlink escape detected under "${targetPath}"`
+      );
+    }
+  } else if (existsSync(dirname(candidate))) {
+    const realDir = realpathSync(dirname(candidate));
+    if (isOutsideRelative(relative(realRoot, realDir))) {
       throw new Error(
         `SecurityError (CVE-2026-19897 guard): Symlink escape detected under "${targetPath}"`
       );
@@ -794,21 +875,43 @@ function resolveSafeCassettePath(targetPath, rootDir) {
   }
   return candidate;
 }
+function snapSafeSplitIndex(str, cursor, rawEnd) {
+  let end = Math.max(cursor + 1, Math.min(str.length, rawEnd));
+  if (end >= str.length) return str.length;
+  const windowStart = Math.max(cursor + 1, end - 32);
+  const windowEnd = Math.min(str.length, end + 32);
+  const slice = str.slice(windowStart, windowEnd);
+  const doubleNl = slice.indexOf("\n\n");
+  if (doubleNl !== -1) {
+    end = windowStart + doubleNl + 2;
+  } else {
+    const singleNl = slice.indexOf("\n");
+    if (singleNl !== -1) {
+      end = windowStart + singleNl + 1;
+    }
+  }
+  if (end < str.length) {
+    const prevCode = str.charCodeAt(end - 1);
+    const nextCode = str.charCodeAt(end);
+    if (prevCode >= 55296 && prevCode <= 56319 && nextCode >= 56320 && nextCode <= 57343) {
+      end++;
+    }
+  }
+  return end;
+}
 var CassetteScrubber = class {
   enabled;
   sensitiveHeaders;
   sensitiveQueryParams;
+  jsonSecretKeys;
   customPatterns;
   constructor(options = {}) {
     this.enabled = options.enabled ?? true;
-    this.sensitiveHeaders = /* @__PURE__ */ new Set([
-      ...DEFAULT_SENSITIVE_HEADERS,
-      ...(options.redactHeaders ?? []).map((h) => h.toLowerCase())
-    ]);
-    this.sensitiveQueryParams = /* @__PURE__ */ new Set([
-      ...DEFAULT_SENSITIVE_QUERY_PARAMS,
-      ...(options.redactQueryParams ?? []).map((q) => q.toLowerCase())
-    ]);
+    const extraHeaders = (options.redactHeaders ?? []).map((h) => h.toLowerCase());
+    const extraQuery = (options.redactQueryParams ?? []).map((q) => q.toLowerCase());
+    this.sensitiveHeaders = /* @__PURE__ */ new Set([...DEFAULT_SENSITIVE_HEADERS, ...extraHeaders]);
+    this.sensitiveQueryParams = /* @__PURE__ */ new Set([...DEFAULT_SENSITIVE_QUERY_PARAMS, ...extraQuery]);
+    this.jsonSecretKeys = /* @__PURE__ */ new Set([...UNAMBIGUOUS_JSON_SECRET_KEYS, ...extraHeaders, ...extraQuery]);
     this.customPatterns = (options.customSecretPatterns ?? []).map((p) => ({
       name: p.name,
       placeholder: `<REDACTED:${p.name}>`,
@@ -826,7 +929,7 @@ var CassetteScrubber = class {
           mutated = true;
         }
       }
-      return mutated ? parsed.toString() : rawUrl;
+      return this.scrubText(mutated ? parsed.toString() : rawUrl);
     } catch {
       return this.scrubText(rawUrl);
     }
@@ -835,99 +938,137 @@ var CassetteScrubber = class {
     const out = {};
     for (const [k, v] of Object.entries(headers)) {
       const lower = k.toLowerCase();
-      if (this.enabled && this.sensitiveHeaders.has(lower)) {
-        out[lower] = "<REDACTED>";
-      } else {
-        out[lower] = this.enabled ? this.scrubText(v) : v;
-      }
+      const scrubbedVal = this.enabled && this.sensitiveHeaders.has(lower) ? "<REDACTED>" : this.enabled ? this.scrubText(v) : v;
+      Object.defineProperty(out, lower, {
+        value: scrubbedVal,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
     }
     return out;
   }
   scrubText(text) {
     if (!this.enabled || !text) return text;
-    let current = text;
-    for (const rule of [...SECRET_RULES, ...this.customPatterns]) {
+    let current = replaceOrFindPemBlocks(text);
+    for (const rule of [...REGEX_SECRET_RULES, ...this.customPatterns]) {
       current = current.replace(rule.regex, rule.placeholder);
     }
     return current;
   }
   /**
-   * Reassembles UTF-8 stream chunks into a single string, scrubs secrets that may
-   * straddle a chunk boundary (e.g. chunk 1 ends with `sk-proj-abc`, chunk 2 starts
-   * with `def1234567890...`), and re-slices back into chunk frames preserving original
-   * timing offsets and approximate chunk sizes!
+   * Reassembles contiguous runs of UTF-8 stream chunks, scrubs secrets that may
+   * straddle a chunk boundary, and re-slices back into chunk frames along newline and
+   * UTF-16 surrogate-pair-safe boundaries while preserving base64 binary frames untouched.
    */
   scrubStreamChunks(chunks) {
     if (!this.enabled || chunks.length === 0) return chunks;
-    if (chunks.some((c) => c.encoding === "base64")) {
-      return chunks.map(
-        (c) => c.encoding === "utf8" ? { ...c, data: this.scrubText(c.data) } : c
-      );
-    }
-    const fullOriginal = chunks.map((c) => c.data).join("");
-    const fullScrubbed = this.scrubText(fullOriginal);
-    if (fullScrubbed === fullOriginal) {
-      return chunks;
-    }
-    const totalOrigLen = Math.max(1, fullOriginal.length);
-    const totalNewLen = fullScrubbed.length;
     const out = [];
-    let cursor = 0;
-    for (let i = 0; i < chunks.length; i++) {
-      const frame = chunks[i];
-      if (i === chunks.length - 1) {
-        out.push({
-          offsetMs: frame.offsetMs,
-          encoding: "utf8",
-          data: fullScrubbed.slice(cursor)
-        });
-      } else {
-        const targetLen = Math.max(
-          1,
-          Math.round(frame.data.length / totalOrigLen * totalNewLen)
-        );
-        const end = Math.min(totalNewLen, cursor + targetLen);
-        out.push({
-          offsetMs: frame.offsetMs,
-          encoding: "utf8",
-          data: fullScrubbed.slice(cursor, end)
-        });
-        cursor = end;
+    let idx = 0;
+    while (idx < chunks.length) {
+      if (chunks[idx].encoding === "base64") {
+        out.push(chunks[idx]);
+        idx++;
+        continue;
+      }
+      const runStart = idx;
+      while (idx < chunks.length && chunks[idx].encoding === "utf8") {
+        idx++;
+      }
+      const run = chunks.slice(runStart, idx);
+      const fullOriginal = run.map((c) => c.data).join("");
+      const fullScrubbed = this.scrubText(fullOriginal);
+      if (fullScrubbed === fullOriginal) {
+        out.push(...run);
+        continue;
+      }
+      const totalOrigLen = Math.max(1, fullOriginal.length);
+      const totalNewLen = fullScrubbed.length;
+      let cursor = 0;
+      for (let i = 0; i < run.length; i++) {
+        const frame = run[i];
+        if (i === run.length - 1 || cursor >= totalNewLen) {
+          out.push({
+            offsetMs: frame.offsetMs,
+            encoding: "utf8",
+            data: fullScrubbed.slice(cursor)
+          });
+          cursor = totalNewLen;
+        } else {
+          const targetLen = Math.max(1, Math.round(frame.data.length / totalOrigLen * totalNewLen));
+          const end = snapSafeSplitIndex(fullScrubbed, cursor, cursor + targetLen);
+          out.push({
+            offsetMs: frame.offsetMs,
+            encoding: "utf8",
+            data: fullScrubbed.slice(cursor, end)
+          });
+          cursor = end;
+        }
       }
     }
     return out;
   }
-  scrubJsonValue(val) {
+  scrubJsonValue(val, seen = /* @__PURE__ */ new WeakSet()) {
     if (!this.enabled || val === null || val === void 0) return val;
     if (typeof val === "string") {
       return this.scrubText(val);
     }
+    if (typeof val !== "object") {
+      return val;
+    }
+    if (seen.has(val)) {
+      return "[Circular]";
+    }
+    seen.add(val);
     if (Array.isArray(val)) {
-      return val.map((item) => this.scrubJsonValue(item));
+      return val.map((item) => this.scrubJsonValue(item, seen));
     }
-    if (typeof val === "object") {
-      const out = {};
-      for (const [k, v] of Object.entries(val)) {
-        if (this.sensitiveHeaders.has(k.toLowerCase()) || this.sensitiveQueryParams.has(k.toLowerCase())) {
-          out[k] = "<REDACTED>";
-        } else {
-          out[k] = this.scrubJsonValue(v);
-        }
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      let nextVal;
+      if (typeof v === "string" && this.jsonSecretKeys.has(k.toLowerCase())) {
+        nextVal = "<REDACTED>";
+      } else {
+        nextVal = this.scrubJsonValue(v, seen);
       }
-      return out;
+      Object.defineProperty(out, k, {
+        value: nextVal,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
     }
-    return val;
+    return out;
   }
 };
-function auditCassetteForSecrets(cassette, cassettePath) {
+function auditCassetteForSecrets(cassette, cassettePath, customSecretPatterns) {
   const findings = [];
+  const rules = [
+    ...REGEX_SECRET_RULES.map((r) => ({ name: r.name, regex: r.regex })),
+    ...customSecretPatterns ?? []
+  ];
   const scanString = (text, location) => {
     if (!text) return;
-    for (const rule of SECRET_RULES) {
-      const rx = new RegExp(rule.regex.source, rule.regex.flags);
+    replaceOrFindPemBlocks(text, (hit) => {
+      if (!hit.includes("<REDACTED")) {
+        findings.push({
+          cassettePath,
+          location,
+          ruleName: "PEM_PRIVATE_KEY",
+          preview: `${hit.slice(0, 15)}...`
+        });
+      }
+    });
+    for (const rule of rules) {
+      const baseFlags = rule.regex.flags.includes("g") ? rule.regex.flags : `${rule.regex.flags}g`;
+      const rx = new RegExp(rule.regex.source, baseFlags);
       let m;
       while ((m = rx.exec(text)) !== null) {
         const hit = m[0];
+        if (!hit) {
+          rx.lastIndex++;
+          continue;
+        }
         if (hit.includes("<REDACTED")) continue;
         findings.push({
           cassettePath,
@@ -941,8 +1082,15 @@ function auditCassetteForSecrets(cassette, cassettePath) {
   cassette.httpInteractions.forEach((entry, idx) => {
     scanString(entry.request.url, `httpInteractions[${idx}].request.url`);
     scanString(entry.request.bodyText, `httpInteractions[${idx}].request.bodyText`);
-    for (const [hk, hv] of Object.entries(entry.request.headers)) {
+    for (const [hk, hv] of Object.entries(entry.request.headers ?? {})) {
       scanString(hv, `httpInteractions[${idx}].request.headers.${hk}`);
+    }
+    if (entry.fingerprint) {
+      scanString(entry.fingerprint.canonicalUrl, `httpInteractions[${idx}].fingerprint.canonicalUrl`);
+      scanString(entry.fingerprint.canonicalBodyText, `httpInteractions[${idx}].fingerprint.canonicalBodyText`);
+    }
+    for (const [hk, hv] of Object.entries(entry.response.headers ?? {})) {
+      scanString(hv, `httpInteractions[${idx}].response.headers.${hk}`);
     }
     if (entry.response.bodyText) {
       scanString(entry.response.bodyText, `httpInteractions[${idx}].response.bodyText`);
@@ -951,9 +1099,21 @@ function auditCassetteForSecrets(cassette, cassettePath) {
       const joined = entry.response.chunks.filter((c) => c.encoding === "utf8").map((c) => c.data).join("");
       scanString(joined, `httpInteractions[${idx}].response.chunks`);
     }
+    if (entry.response.reconstructed) {
+      scanString(
+        JSON.stringify(entry.response.reconstructed),
+        `httpInteractions[${idx}].response.reconstructed`
+      );
+    }
   });
   cassette.mcpExchanges.forEach((ex, idx) => {
     scanString(JSON.stringify(ex.request), `mcpExchanges[${idx}].request`);
+    if (ex.canonicalParams !== void 0) {
+      scanString(JSON.stringify(ex.canonicalParams), `mcpExchanges[${idx}].canonicalParams`);
+    }
+    if (ex.notifications && ex.notifications.length > 0) {
+      scanString(JSON.stringify(ex.notifications), `mcpExchanges[${idx}].notifications`);
+    }
     if (ex.response) {
       scanString(JSON.stringify(ex.response), `mcpExchanges[${idx}].response`);
     }
@@ -1000,7 +1160,7 @@ function reconstructStreamSummary(chunks, contentType, dialect, fallbackModel) {
   const fullText = chunks.map((c) => c.encoding === "base64" ? Buffer.from(c.data, "base64").toString("utf8") : c.data).join("");
   const ttftMs = chunks.length > 0 ? Math.round(chunks[0].offsetMs * 100) / 100 : 0;
   const totalStreamMs = chunks.length > 0 ? Math.round(chunks.reduce((acc, c) => acc + c.offsetMs, 0) * 100) / 100 : 0;
-  const isSse = contentType.toLowerCase().includes("text/event-stream") || fullText.includes("data: ");
+  const isSse = contentType.toLowerCase().includes("text/event-stream") || /(?:^|\r?\n)(?:event|data):\s/.test(fullText);
   const protocol = isSse ? "sse" : contentType.toLowerCase().includes("ndjson") || contentType.toLowerCase().includes("jsonl") ? "ndjson" : "raw-chunks";
   let provider = null;
   let model = fallbackModel;
@@ -1183,7 +1343,8 @@ function reconstructStreamSummary(chunks, contentType, dialect, fallbackModel) {
     ...Object.keys(usage).length > 0 ? { usage } : {}
   };
 }
-function teeAndCaptureWebStream(liveStream, startedAtPerfMs, onComplete) {
+function teeAndCaptureWebStream(liveStream, startedAtPerfMs, onComplete, options) {
+  const isBinary = options?.binary ?? false;
   const reader = liveStream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const frames = [];
@@ -1192,9 +1353,11 @@ function teeAndCaptureWebStream(liveStream, startedAtPerfMs, onComplete) {
   const finalize = () => {
     if (finalized) return;
     finalized = true;
-    const tail = decoder.decode();
-    if (tail.length > 0) {
-      frames.push({ offsetMs: 0, encoding: "utf8", data: tail });
+    if (!isBinary) {
+      const tail = decoder.decode();
+      if (tail.length > 0) {
+        frames.push({ offsetMs: 0, encoding: "utf8", data: tail });
+      }
     }
     onComplete(frames);
   };
@@ -1210,14 +1373,23 @@ function teeAndCaptureWebStream(liveStream, startedAtPerfMs, onComplete) {
         const now = performance.now();
         const offsetMs = Math.max(0, Math.round((now - lastTick) * 100) / 100);
         lastTick = now;
-        const decodedText = decoder.decode(value, { stream: true });
-        if (decodedText.length > 0) {
-          frames.push({
-            offsetMs,
-            encoding: "utf8",
-            data: decodedText
-          });
-        } else if (value.byteLength > 0) {
+        if (isBinary) {
+          if (value.byteLength > 0) {
+            frames.push({
+              offsetMs,
+              encoding: "base64",
+              data: Buffer.from(value).toString("base64")
+            });
+          }
+        } else {
+          const decodedText = decoder.decode(value, { stream: true });
+          if (decodedText.length > 0) {
+            frames.push({
+              offsetMs,
+              encoding: "utf8",
+              data: decodedText
+            });
+          }
         }
         controller.enqueue(value);
       } catch (err) {
@@ -1279,6 +1451,11 @@ function createReplayedWebStream(chunks, pacing = "instant", signal) {
 }
 
 // src/http-interceptor.ts
+var NULL_BODY_STATUSES = /* @__PURE__ */ new Set([101, 204, 205, 304]);
+function isBinaryContentType(contentType) {
+  const lower = contentType.toLowerCase();
+  return lower.includes("octet-stream") || lower.includes("image/") || lower.includes("audio/") || lower.includes("video/") || lower.includes("protobuf") || lower.includes("application/pdf") || lower.includes("application/zip");
+}
 function createEmptyCassette(name) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   return {
@@ -1300,9 +1477,11 @@ function loadCassetteFile(filePath) {
   parsed.mcpExchanges = parsed.mcpExchanges ?? [];
   return parsed;
 }
-function saveCassetteFile(filePath, cassette) {
+function saveCassetteFile(filePath, cassette, options) {
   mkdirSync2(dirname2(filePath), { recursive: true });
-  cassette.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (options?.touchUpdatedAt || !cassette.updatedAt) {
+    cassette.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  }
   writeFileSync(filePath, JSON.stringify(cassette, null, 2) + "\n", "utf8");
 }
 function headersToRecord(headers) {
@@ -1317,7 +1496,9 @@ function headersToRecord(headers) {
   if (Array.isArray(headers)) {
     for (const item of headers) {
       if (Array.isArray(item) && item.length >= 2) {
-        out[String(item[0]).toLowerCase()] = String(item[1]);
+        const k = String(item[0]).toLowerCase();
+        const v = String(item[1]);
+        out[k] = out[k] ? `${out[k]}, ${v}` : v;
       }
     }
     return out;
@@ -1394,6 +1575,7 @@ var AgentVcrSession = class {
   cassette;
   consumedIndices = /* @__PURE__ */ new Set();
   pendingStreams = /* @__PURE__ */ new Set();
+  nextHttpSeq = 1;
   dirty = false;
   active = false;
   savedFetch = null;
@@ -1422,6 +1604,7 @@ var AgentVcrSession = class {
     } else {
       this.cassette = loadCassetteFile(this.cassettePath);
     }
+    this.nextHttpSeq = this.cassette.httpInteractions.length + 1;
   }
   get stats() {
     const total = this.cassette.httpInteractions.length;
@@ -1473,7 +1656,7 @@ var AgentVcrSession = class {
       await Promise.allSettled([...this.pendingStreams]);
     }
     if (this.dirty) {
-      saveCassetteFile(this.cassettePath, this.cassette);
+      saveCassetteFile(this.cassettePath, this.cassette, { touchUpdatedAt: true });
       this.dirty = false;
     }
     if (this.options.strictUnusedEntries && (this.mode === "replay" || this.mode === "auto" && !this.dirty)) {
@@ -1500,10 +1683,29 @@ var AgentVcrSession = class {
       return false;
     }
   }
+  recomputedHashes = /* @__PURE__ */ new WeakMap();
+  entryMatchesHash(entry, hash) {
+    if (entry.fingerprint.hash === hash) return true;
+    if (!this.options.canonicalizer) return false;
+    let recomputed = this.recomputedHashes.get(entry);
+    if (!recomputed) {
+      recomputed = computeRequestFingerprint(
+        {
+          method: entry.request.method,
+          url: entry.request.url,
+          headers: entry.request.headers,
+          bodyText: entry.request.bodyText
+        },
+        this.options.canonicalizer
+      ).hash;
+      this.recomputedHashes.set(entry, recomputed);
+    }
+    return recomputed === hash;
+  }
   findMatchingInteraction(hash) {
     for (let i = 0; i < this.cassette.httpInteractions.length; i++) {
       const entry = this.cassette.httpInteractions[i];
-      if (entry.fingerprint.hash === hash && !this.consumedIndices.has(i)) {
+      if (!this.consumedIndices.has(i) && this.entryMatchesHash(entry, hash)) {
         this.consumedIndices.add(i);
         return entry;
       }
@@ -1511,7 +1713,7 @@ var AgentVcrSession = class {
     if (this.options.allowSequentialDuplicates ?? true) {
       for (let i = 0; i < this.cassette.httpInteractions.length; i++) {
         const entry = this.cassette.httpInteractions[i];
-        if (entry.fingerprint.hash === hash) {
+        if (this.entryMatchesHash(entry, hash)) {
           return entry;
         }
       }
@@ -1582,52 +1784,58 @@ var AgentVcrSession = class {
       canonicalBody: this.scrubber.scrubJsonValue(fp.canonicalBody),
       canonicalBodyText: this.scrubber.scrubText(fp.canonicalBodyText)
     };
-    const entryId = `http_${String(this.cassette.httpInteractions.length + 1).padStart(3, "0")}`;
+    const entryId = `http_${String(this.nextHttpSeq++).padStart(3, "0")}`;
     if (isStream && liveResp.body) {
       let resolveDone;
       const donePromise = new Promise((r) => {
         resolveDone = r;
       });
       this.pendingStreams.add(donePromise);
-      const teedBody = teeAndCaptureWebStream(liveResp.body, performance.now(), (rawChunks) => {
-        try {
-          const scrubbedChunks = this.scrubber.scrubStreamChunks(rawChunks);
-          const reconstructed = reconstructStreamSummary(
-            scrubbedChunks,
-            contentType,
-            fp.dialect,
-            fp.model
-          );
-          const entry2 = {
-            id: entryId,
-            kind: "http-stream",
-            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-            fingerprint: scrubbedFp,
-            request: scrubbedReq,
-            response: {
-              status: liveResp.status,
-              statusText: liveResp.statusText,
-              headers: scrubbedRespHeaders,
-              latencyMs: headersLatencyMs,
-              chunks: scrubbedChunks,
-              reconstructed
-            }
-          };
-          this.cassette.httpInteractions.push(entry2);
-          this.dirty = true;
-        } finally {
-          this.pendingStreams.delete(donePromise);
-          resolveDone();
-        }
-      });
-      return new Response(teedBody, {
+      const streamIsBinary = isBinaryContentType(contentType);
+      const teedBody = teeAndCaptureWebStream(
+        liveResp.body,
+        performance.now(),
+        (rawChunks) => {
+          try {
+            const scrubbedChunks = this.scrubber.scrubStreamChunks(rawChunks);
+            const reconstructed = reconstructStreamSummary(
+              scrubbedChunks,
+              contentType,
+              fp.dialect,
+              fp.model
+            );
+            const entry2 = {
+              id: entryId,
+              kind: "http-stream",
+              recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              fingerprint: scrubbedFp,
+              request: scrubbedReq,
+              response: {
+                status: liveResp.status,
+                statusText: liveResp.statusText,
+                headers: scrubbedRespHeaders,
+                latencyMs: headersLatencyMs,
+                chunks: scrubbedChunks,
+                reconstructed
+              }
+            };
+            this.cassette.httpInteractions.push(entry2);
+            this.dirty = true;
+          } finally {
+            this.pendingStreams.delete(donePromise);
+            resolveDone();
+          }
+        },
+        { binary: streamIsBinary }
+      );
+      return new Response(NULL_BODY_STATUSES.has(liveResp.status) ? null : teedBody, {
         status: liveResp.status,
         statusText: liveResp.statusText,
         headers: respHeaders
       });
     }
     const rawBuf = Buffer.from(await liveResp.arrayBuffer());
-    const isBinary = contentType.includes("octet-stream") || contentType.includes("image/") || contentType.includes("audio/") || contentType.includes("protobuf");
+    const isBinary = isBinaryContentType(contentType);
     const bodyEncoding = isBinary ? "base64" : "utf8";
     const bodyText = isBinary ? rawBuf.toString("base64") : this.scrubber.scrubText(rawBuf.toString("utf8"));
     const entry = {
@@ -1647,7 +1855,7 @@ var AgentVcrSession = class {
     };
     this.cassette.httpInteractions.push(entry);
     this.dirty = true;
-    return new Response(rawBuf, {
+    return new Response(NULL_BODY_STATUSES.has(liveResp.status) ? null : rawBuf, {
       status: liveResp.status,
       statusText: liveResp.statusText,
       headers: respHeaders
@@ -1660,6 +1868,13 @@ var AgentVcrSession = class {
   buildReplayedResponse(hit, signal) {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+    if (NULL_BODY_STATUSES.has(hit.response.status)) {
+      return new Response(null, {
+        status: hit.response.status,
+        statusText: hit.response.statusText,
+        headers: hit.response.headers
+      });
     }
     if (hit.kind === "http-stream" && hit.response.chunks) {
       const stream = createReplayedWebStream(
@@ -1708,10 +1923,13 @@ var AgentVcrSession = class {
           options = urlOrOpts;
           callback = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
           const proto = options.protocol ?? defaultProtocol;
-          const host = options.hostname ?? options.host ?? "localhost";
-          const portPart = options.port && !String(host).includes(":") ? `:${options.port}` : "";
+          const rawHost = String(options.hostname ?? options.host ?? "localhost");
+          const isUnbracketedIpv6 = rawHost.includes(":") && !rawHost.startsWith("[") && (options.hostname !== void 0 || rawHost.indexOf(":") !== rawHost.lastIndexOf(":"));
+          const formattedHost = isUnbracketedIpv6 ? `[${rawHost}]` : rawHost;
+          const hasEmbeddedPort = !isUnbracketedIpv6 && (formattedHost.startsWith("[") ? /\]:\d+$/.test(formattedHost) : formattedHost.includes(":"));
+          const portPart = options.port && !hasEmbeddedPort ? `:${options.port}` : "";
           const pathPart = options.path ?? "/";
-          targetUrl = new URL(`${proto}//${host}${portPart}${pathPart}`);
+          targetUrl = new URL(`${proto}//${formattedHost}${portPart}${pathPart}`);
         }
         if (this.shouldPassthroughHost(targetUrl.toString())) {
           return origReqFn(urlOrOpts, optsOrCb, maybeCb);
@@ -1870,14 +2088,16 @@ var AgentVcrProxyServer = class {
     this.realFetch = globalThis.fetch;
     this.session = new AgentVcrSession({
       cassettePath: options.cassettePath,
+      ...options.cassettesRootDir ? { cassettesRootDir: options.cassettesRootDir } : {},
       mode: options.mode ?? "auto",
       replayPacing: options.replayPacing ?? "instant",
       interceptFetch: false,
       interceptNodeHttp: false,
       canonicalizer: {
-        // Match pathname & query so replaying against a different upstream port or host works seamlessly!
-        urlMatchScope: "pathname-and-query"
-      }
+        urlMatchScope: "pathname-and-query",
+        ...options.canonicalizer
+      },
+      ...options.scrubber ? { scrubber: options.scrubber } : {}
     });
   }
   get port() {
@@ -1933,6 +2153,12 @@ var AgentVcrProxyServer = class {
       ]) {
         delete hdrs[hop];
       }
+      const abortCtrl = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          abortCtrl.abort();
+        }
+      });
       const vcrResp = await this.session.executeHttp(
         {
           method: (req.method ?? "GET").toUpperCase(),
@@ -1940,7 +2166,7 @@ var AgentVcrProxyServer = class {
           headers: hdrs,
           bodyText: bodyBuf.toString("utf8"),
           bodyBytes: bodyBuf.length > 0 ? new Uint8Array(bodyBuf) : null,
-          signal: null
+          signal: abortCtrl.signal
         },
         this.realFetch
       );
@@ -1972,6 +2198,9 @@ import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3 } from "node:fs";
 import { basename as basename2 } from "node:path";
 import { createInterface } from "node:readline";
+function rpcIdKey(id) {
+  return `${typeof id}:${String(id)}`;
+}
 function stableSortParams(val) {
   if (val === null || typeof val !== "object") return val;
   if (Array.isArray(val)) return val.map(stableSortParams);
@@ -1979,18 +2208,22 @@ function stableSortParams(val) {
   const out = {};
   for (const k of Object.keys(rec).sort()) {
     if (rec[k] !== void 0) {
-      out[k] = stableSortParams(rec[k]);
+      Object.defineProperty(out, k, {
+        value: stableSortParams(rec[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
     }
   }
   return out;
 }
 function computeMcpParamsHash(method, params) {
   let normalizedInput = params;
-  if (method === "initialize" && params && typeof params === "object") {
+  if (method === "initialize" && params && typeof params === "object" && !Array.isArray(params)) {
     const clone = { ...params };
-    if (clone.clientInfo && typeof clone.clientInfo === "object") {
-      clone.clientInfo = { name: clone.clientInfo.name ?? "mcp-client" };
-    }
+    delete clone.clientInfo;
+    delete clone.protocolVersion;
     normalizedInput = clone;
   }
   const canonicalParams = stableSortParams(normalizedInput ?? {});
@@ -2005,6 +2238,7 @@ var McpStdioVcr = class {
   options;
   shouldRecordLive;
   child = null;
+  childSpawnError = null;
   dirty = false;
   consumedExchangeIndices = /* @__PURE__ */ new Set();
   inflightLive = /* @__PURE__ */ new Map();
@@ -2042,12 +2276,36 @@ var McpStdioVcr = class {
         `[AgentVCR] MCP stdio live recording requires \`command\` (cassette not found at ${this.cassettePath})`
       );
     }
+    this.childSpawnError = null;
     const proc = spawn(this.options.command, this.options.args ?? [], {
       cwd: this.options.cwd,
       env: { ...process.env, ...this.options.env },
       stdio: ["pipe", "pipe", "pipe"]
     });
     this.child = proc;
+    proc.stderr.resume();
+    proc.on("error", (err) => {
+      this.childSpawnError = err;
+      if (this.child === proc) {
+        this.child = null;
+      }
+      for (const [, waiter] of this.inflightLive) {
+        waiter.reject(err);
+      }
+      this.inflightLive.clear();
+    });
+    await new Promise((resolveSpawn, rejectSpawn) => {
+      const onSpawn = () => {
+        proc.removeListener("error", onErr);
+        resolveSpawn();
+      };
+      const onErr = (err) => {
+        proc.removeListener("spawn", onSpawn);
+        rejectSpawn(err);
+      };
+      proc.once("spawn", onSpawn);
+      proc.once("error", onErr);
+    });
     const rl = createInterface({ input: proc.stdout });
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -2071,7 +2329,7 @@ var McpStdioVcr = class {
         }
         return;
       }
-      const key = String(msg.id);
+      const key = rpcIdKey(msg.id);
       const pending = this.inflightLive.get(key);
       if (!pending) return;
       this.inflightLive.delete(key);
@@ -2184,7 +2442,10 @@ var McpStdioVcr = class {
       }
       return null;
     }
-    const idKey = String(msg.id);
+    if (this.childSpawnError) {
+      throw this.childSpawnError;
+    }
+    const idKey = rpcIdKey(msg.id);
     return new Promise((resolveResp, rejectResp) => {
       this.inflightLive.set(idKey, {
         startedAt: performance.now(),
@@ -2239,20 +2500,22 @@ var McpStdioVcr = class {
       });
     }
     if (this.dirty) {
-      saveCassetteFile(this.cassettePath, this.cassette);
+      saveCassetteFile(this.cassettePath, this.cassette, { touchUpdatedAt: true });
       this.dirty = false;
     }
   }
 };
-async function runMcpStdioReplayServer(cassettePath) {
+async function runMcpStdioReplayServer(cassettePath, io) {
+  const input = io?.input ?? process.stdin;
+  const output = io?.output ?? process.stdout;
   const vcr = new McpStdioVcr({
     cassettePath,
     mode: "replay",
     onNotification: (notif) => {
-      process.stdout.write(JSON.stringify(notif) + "\n");
+      output.write(JSON.stringify(notif) + "\n");
     }
   });
-  const rl = createInterface({ input: process.stdin, terminal: false });
+  const rl = createInterface({ input, terminal: false });
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -2265,7 +2528,7 @@ async function runMcpStdioReplayServer(cassettePath) {
     try {
       const resp = await vcr.sendMessage(msg);
       if (resp) {
-        process.stdout.write(JSON.stringify(resp) + "\n");
+        output.write(JSON.stringify(resp) + "\n");
       }
     } catch (err) {
       if (msg.id !== void 0 && msg.id !== null) {
@@ -2277,7 +2540,7 @@ async function runMcpStdioReplayServer(cassettePath) {
             message: err instanceof Error ? err.message : String(err)
           }
         };
-        process.stdout.write(JSON.stringify(errResp) + "\n");
+        output.write(JSON.stringify(errResp) + "\n");
       }
     }
   }
@@ -2286,7 +2549,7 @@ async function runMcpStdioReplayServer(cassettePath) {
 }
 
 // src/polly-migrator.ts
-import { readdirSync, readFileSync as readFileSync2, statSync } from "node:fs";
+import { lstatSync as lstatSync2, readdirSync, readFileSync as readFileSync2 } from "node:fs";
 import { basename as basename3, dirname as dirname3, join, relative as relative2 } from "node:path";
 function harHeadersToRecord(list) {
   const out = {};
@@ -2299,7 +2562,7 @@ function harHeadersToRecord(list) {
   return out;
 }
 function splitHarSseTextIntoFrames(rawText, totalMs) {
-  const normalized = rawText.replace(/\r\n/g, "\n");
+  const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const parts = normalized.split("\n\n").filter((p) => p.length > 0);
   if (parts.length <= 1) {
     return [{ offsetMs: Math.max(0, totalMs), encoding: "utf8", data: rawText }];
@@ -2432,7 +2695,8 @@ function migratePollyHarFile(harFilePath, outRootDir, options) {
 function walkHarFiles(dir, acc = []) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    const st = statSync(full);
+    const st = lstatSync2(full);
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       walkHarFiles(full, acc);
     } else if (st.isFile() && entry.toLowerCase().endsWith(".har")) {
@@ -2469,18 +2733,19 @@ function migratePollyDirectory(inputDir, outRootDir, options) {
 }
 
 // src/vitest-jest.ts
-import { existsSync as existsSync4, readdirSync as readdirSync2, statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync4, lstatSync as lstatSync3, readdirSync as readdirSync2, statSync } from "node:fs";
 import { join as join2 } from "node:path";
 function collectCassetteFiles(dirOrFile, acc = []) {
   if (!existsSync4(dirOrFile)) return acc;
-  const st = statSync2(dirOrFile);
+  const st = statSync(dirOrFile);
   if (st.isFile()) {
     if (dirOrFile.endsWith(".json")) acc.push(dirOrFile);
     return acc;
   }
   for (const entry of readdirSync2(dirOrFile)) {
     const full = join2(dirOrFile, entry);
-    const est = statSync2(full);
+    const est = lstatSync3(full);
+    if (est.isSymbolicLink()) continue;
     if (est.isDirectory()) {
       collectCassetteFiles(full, acc);
     } else if (est.isFile() && entry.endsWith(".agentvcr.json")) {
@@ -2503,7 +2768,7 @@ function verifyCassetteDirectory(targetPath, options) {
       const cassette = loadCassetteFile(file);
       totalHttpInteractions += cassette.httpInteractions.length;
       totalMcpExchanges += cassette.mcpExchanges.length;
-      const secrets = auditCassetteForSecrets(cassette, file);
+      const secrets = auditCassetteForSecrets(cassette, file, options?.customSecretPatterns);
       secretFindings.push(...secrets);
       if (maxAgeDays > 0 && cassette.updatedAt) {
         const updatedMs = Date.parse(cassette.updatedAt);
@@ -2535,10 +2800,19 @@ function verifyCassetteDirectory(targetPath, options) {
 }
 
 // src/cli.ts
+var AGENTVCR_VERSION = "0.1.1";
+function parseBooleanValue(val, defaultVal) {
+  if (val === void 0) return defaultVal;
+  if (typeof val === "boolean") return val;
+  const norm = val.trim().toLowerCase();
+  if (norm === "false" || norm === "0" || norm === "no" || norm === "off") return false;
+  if (norm === "true" || norm === "1" || norm === "yes" || norm === "on") return true;
+  return defaultVal;
+}
 function parseArgs(argv) {
-  const flags = {};
+  const flags = /* @__PURE__ */ Object.create(null);
   const positionals = [];
-  const bools = /* @__PURE__ */ new Set(["help", "h", "version", "v", "fail-on-secrets", "json", "realtime"]);
+  const pureBools = /* @__PURE__ */ new Set(["help", "h", "version", "v", "json", "realtime", "no-fail-on-secrets"]);
   let i = 0;
   while (i < argv.length) {
     const tok = argv[i];
@@ -2548,7 +2822,15 @@ function parseArgs(argv) {
         flags[tok.slice(2, eq)] = tok.slice(eq + 1);
       } else {
         const key = tok.slice(2);
-        if (bools.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+        const next = argv[i + 1];
+        if (key === "fail-on-secrets") {
+          if (next !== void 0 && /^(?:true|false|1|0|yes|no)$/i.test(next)) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
+        } else if (pureBools.has(key) || next === void 0 || /^-[A-Za-z-]/.test(next)) {
           flags[key] = true;
         } else {
           flags[key] = argv[++i];
@@ -2558,6 +2840,14 @@ function parseArgs(argv) {
       flags.help = true;
     } else if (tok === "-v") {
       flags.version = true;
+    } else if (tok === "-o") {
+      if (i + 1 < argv.length && !/^-[A-Za-z-]/.test(argv[i + 1])) {
+        flags.out = argv[++i];
+      } else {
+        flags.out = "";
+      }
+    } else if (tok.startsWith("-o=")) {
+      flags.out = tok.slice(3);
     } else {
       positionals.push(tok);
     }
@@ -2567,181 +2857,240 @@ function parseArgs(argv) {
   return { command, positionals, flags };
 }
 function printHelp() {
-  process.stdout.write(`agentvcr v0.1.0 \u2014 Streaming SSE, Multi-Provider LLM & MCP 2025-11-25 VCR + Polly.JS Migrator
+  process.stdout.write(`agentvcr v${AGENTVCR_VERSION} \u2014 Streaming SSE, Multi-Provider LLM & MCP 2025-11-25 VCR + Polly.JS Migrator
 
 Usage:
-  agentvcr proxy --target <https://api.openai.com> --cassette <file.agentvcr.json> [--port 8787] [--mode auto|record|replay]
+  agentvcr proxy --target <https://api.openai.com> --cassette <file.agentvcr.json> [--port 8787] [--mode auto|record|replay] [--realtime]
   agentvcr mcp-replay --cassette <file.agentvcr.json>
-  agentvcr migrate-polly <polly-har-dir-or-file> --out <cassettes-dir>
-  agentvcr verify <cassettes-dir> [--fail-on-secrets] [--max-age-days 0] [--json]
-  agentvcr inspect <file.agentvcr.json> [--html timeline.html] [--json]
+  agentvcr migrate-polly <polly-har-dir-or-file> [--out|-o <cassettes-dir>] [--json]
+  agentvcr verify <cassettes-dir> [--fail-on-secrets[=true|false]|--no-fail-on-secrets] [--max-age-days 0] [--json]
+  agentvcr inspect <file.agentvcr.json> [--html <timeline.html>] [--json]
+  agentvcr timeline <file.agentvcr.json> [-o|--out <timeline.html>] [--json]
+  agentvcr diff <base.agentvcr.json> <head.agentvcr.json> [--json]
 `);
 }
 async function runCli(argv = process.argv.slice(2)) {
   const { command, positionals, flags } = parseArgs(argv);
   if (flags.version || command === "version") {
-    process.stdout.write("0.1.0\n");
+    process.stdout.write(`${AGENTVCR_VERSION}
+`);
     return 0;
   }
   if (flags.help || command === "help") {
     printHelp();
     return 0;
   }
-  switch (command) {
-    case "proxy": {
-      const target = typeof flags.target === "string" ? flags.target : "";
-      const cassettePath = typeof flags.cassette === "string" ? flags.cassette : "";
-      if (!target || !cassettePath) {
-        process.stderr.write("Error: agentvcr proxy requires --target <url> and --cassette <path>\n");
-        return 2;
-      }
-      const port = typeof flags.port === "string" ? Number(flags.port) : 8787;
-      const mode = typeof flags.mode === "string" ? flags.mode : "auto";
-      const proxy = new AgentVcrProxyServer({
-        targetOrigin: target,
-        cassettePath,
-        mode,
-        port,
-        replayPacing: flags.realtime ? "realtime" : "instant"
-      });
-      const info = await proxy.start();
-      process.stdout.write(
-        `AgentVCR proxy listening on ${info.baseUrl} -> ${target} (mode=${mode}, cassette=${resolve2(cassettePath)})
-`
-      );
-      await new Promise((resolveStop) => {
-        const stop = () => {
-          void proxy.stop().then(() => resolveStop());
-        };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-      });
-      return 0;
-    }
-    case "mcp-replay": {
-      const cassettePath = (typeof flags.cassette === "string" ? flags.cassette : positionals[0]) ?? "";
-      if (!cassettePath) {
-        process.stderr.write("Error: agentvcr mcp-replay requires --cassette <file.agentvcr.json>\n");
-        return 2;
-      }
-      return await runMcpStdioReplayServer(cassettePath);
-    }
-    case "migrate-polly": {
-      const srcPath = positionals[0];
-      const outDir = typeof flags.out === "string" ? flags.out : "cassettes";
-      if (!srcPath) {
-        process.stderr.write("Error: agentvcr migrate-polly <har-dir-or-file> --out <dir>\n");
-        return 2;
-      }
-      if (srcPath.toLowerCase().endsWith(".har")) {
-        const item = migratePollyHarFile(srcPath, outDir);
+  try {
+    switch (command) {
+      case "proxy": {
+        const target = typeof flags.target === "string" ? flags.target : "";
+        const cassettePath = typeof flags.cassette === "string" ? flags.cassette : "";
+        if (!target || !cassettePath) {
+          process.stderr.write("Error: agentvcr proxy requires --target <url> and --cassette <path>\n");
+          return 2;
+        }
+        const port = typeof flags.port === "string" ? Number(flags.port) : 8787;
+        const mode = typeof flags.mode === "string" ? flags.mode : "auto";
+        const proxy = new AgentVcrProxyServer({
+          targetOrigin: target,
+          cassettePath,
+          mode,
+          port,
+          replayPacing: flags.realtime ? "realtime" : "instant"
+        });
+        const info = await proxy.start();
         process.stdout.write(
-          `Migrated ${item.interactionsMigrated} interaction(s) (${item.streamsReconstructed} SSE stream(s)) -> ${item.outputCassettePath}
+          `AgentVCR proxy listening on ${info.baseUrl} -> ${target} (mode=${mode}, cassette=${resolve2(cassettePath)})
 `
         );
+        await new Promise((resolveStop) => {
+          const stop = () => {
+            void proxy.stop().then(() => resolveStop());
+          };
+          process.once("SIGINT", stop);
+          process.once("SIGTERM", stop);
+        });
         return 0;
       }
-      const report = migratePollyDirectory(srcPath, outDir);
-      if (flags.json) {
-        process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-      } else {
-        process.stdout.write(
-          `Migrated ${report.migratedCount} Polly.JS HAR archive(s) into ${resolve2(outDir)}
-`
-        );
-        for (const rej of report.rejectedUnsafePaths) {
-          process.stderr.write(`  [BLOCKED UNSAFE HAR] ${rej.sourceHarPath}: ${rej.reason}
-`);
+      case "mcp-replay": {
+        const cassettePath = (typeof flags.cassette === "string" ? flags.cassette : positionals[0]) ?? "";
+        if (!cassettePath) {
+          process.stderr.write("Error: agentvcr mcp-replay requires --cassette <file.agentvcr.json>\n");
+          return 2;
         }
+        return await runMcpStdioReplayServer(cassettePath);
       }
-      return 0;
-    }
-    case "verify": {
-      const targetDir = positionals[0] ?? "cassettes";
-      const maxAgeDays = typeof flags["max-age-days"] === "string" ? Number(flags["max-age-days"]) : 0;
-      const report = verifyCassetteDirectory(targetDir, {
-        failOnSecrets: Boolean(flags["fail-on-secrets"] ?? true),
-        maxAgeDays
-      });
-      if (flags.json) {
-        process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-      } else {
-        process.stdout.write(
-          `Verified ${report.scannedFiles} cassette(s) (${report.totalHttpInteractions} HTTP/SSE, ${report.totalMcpExchanges} MCP): ${report.passed ? "PASSED" : "FAILED"}
+      case "migrate-polly": {
+        const srcPath = positionals[0];
+        const outDir = typeof flags.out === "string" && flags.out ? flags.out : "cassettes";
+        if (!srcPath) {
+          process.stderr.write("Error: agentvcr migrate-polly <har-dir-or-file> [--out|-o <dir>]\n");
+          return 2;
+        }
+        if (srcPath.toLowerCase().endsWith(".har")) {
+          const item = migratePollyHarFile(srcPath, outDir);
+          if (flags.json) {
+            process.stdout.write(
+              JSON.stringify(
+                { migratedCount: 1, rejectedUnsafePaths: [], items: [item] },
+                null,
+                2
+              ) + "\n"
+            );
+          } else {
+            process.stdout.write(
+              `Migrated ${item.interactionsMigrated} interaction(s) (${item.streamsReconstructed} SSE stream(s)) -> ${item.outputCassettePath}
 `
-        );
-        for (const sf of report.secretFindings) {
-          process.stderr.write(
-            `  [SECRET LEAK] ${sf.cassettePath} @ ${sf.location}: ${sf.ruleName} (${sf.preview})
+            );
+          }
+          return 0;
+        }
+        const report = migratePollyDirectory(srcPath, outDir);
+        if (flags.json) {
+          process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+        } else {
+          process.stdout.write(
+            `Migrated ${report.migratedCount} Polly.JS HAR archive(s) into ${resolve2(outDir)}
 `
           );
-        }
-        for (const se of report.schemaErrors) {
-          process.stderr.write(`  [SCHEMA ERROR] ${se.cassettePath}: ${se.error}
+          for (const rej of report.rejectedUnsafePaths) {
+            process.stderr.write(`  [BLOCKED UNSAFE HAR] ${rej.sourceHarPath}: ${rej.reason}
 `);
+          }
         }
-        for (const st of report.staleFiles) {
-          process.stderr.write(`  [STALE] ${st.cassettePath}: ${st.ageDays} days old
-`);
-        }
-      }
-      return report.passed ? 0 : 1;
-    }
-    case "inspect": {
-      const casFile = positionals[0];
-      if (!casFile) {
-        process.stderr.write("Error: agentvcr inspect <file.agentvcr.json> [--html timeline.html]\n");
-        return 2;
-      }
-      const cassette = loadCassetteFile(casFile);
-      if (typeof flags.html === "string") {
-        const html = renderCassetteHtmlTimeline(cassette);
-        mkdirSync3(dirname4(resolve2(flags.html)), { recursive: true });
-        writeFileSync2(flags.html, html, "utf8");
-        process.stdout.write(`Exported HTML cassette timeline to ${resolve2(flags.html)}
-`);
         return 0;
       }
-      if (flags.json) {
-        process.stdout.write(JSON.stringify(cassette, null, 2) + "\n");
-      } else {
-        process.stdout.write(
-          [
-            `Cassette: ${cassette.name} (${cassette.schemaVersion})`,
-            `HTTP/SSE Interactions: ${cassette.httpInteractions.length}`,
-            ...cassette.httpInteractions.map(
-              (h) => `  - [${h.id}] ${h.kind} ${h.request.method} ${h.request.url} -> ${h.response.status}${h.response.reconstructed ? ` (${h.response.chunks?.length ?? 0} chunks, "${h.response.reconstructed.assembledText.slice(0, 60)}")` : ""}`
-            ),
-            `MCP JSON-RPC Exchanges: ${cassette.mcpExchanges.length}`,
-            ...cassette.mcpExchanges.map(
-              (m) => `  - [${m.id}] ${m.transport} ${m.method} (${Math.round(m.durationMs)}ms)`
-            ),
-            ""
-          ].join("\n")
-        );
-      }
-      return 0;
-    }
-    case "diff": {
-      const baseFile = positionals[0];
-      const headFile = positionals[1];
-      if (!baseFile || !headFile) {
-        process.stderr.write("Error: agentvcr diff <base.agentvcr.json> <head.agentvcr.json>\n");
-        return 2;
-      }
-      const rep = compareCassettes(loadCassetteFile(baseFile), loadCassetteFile(headFile));
-      process.stdout.write(flags.json ? JSON.stringify(rep, null, 2) + "\n" : formatCassetteComparisonMarkdown(rep));
-      return 0;
-    }
-    default:
-      process.stderr.write(`Unknown command: ${command}
+      case "verify": {
+        const targetDir = positionals[0] ?? "cassettes";
+        const maxAgeDays = typeof flags["max-age-days"] === "string" ? Number(flags["max-age-days"]) : 0;
+        if (!Number.isFinite(maxAgeDays) || maxAgeDays < 0) {
+          process.stderr.write("Error: --max-age-days must be a non-negative number\n");
+          return 2;
+        }
+        const failOnSecrets = flags["no-fail-on-secrets"] === true ? false : parseBooleanValue(flags["fail-on-secrets"], true);
+        const report = verifyCassetteDirectory(targetDir, {
+          failOnSecrets,
+          maxAgeDays
+        });
+        if (flags.json) {
+          process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+        } else {
+          process.stdout.write(
+            `Verified ${report.scannedFiles} cassette(s) (${report.totalHttpInteractions} HTTP/SSE, ${report.totalMcpExchanges} MCP): ${report.passed ? "PASSED" : "FAILED"}
+`
+          );
+          for (const sf of report.secretFindings) {
+            process.stderr.write(
+              `  [SECRET LEAK] ${sf.cassettePath} @ ${sf.location}: ${sf.ruleName} (${sf.preview})
+`
+            );
+          }
+          for (const se of report.schemaErrors) {
+            process.stderr.write(`  [SCHEMA ERROR] ${se.cassettePath}: ${se.error}
 `);
-      printHelp();
-      return 2;
+          }
+          for (const st of report.staleFiles) {
+            process.stderr.write(`  [STALE] ${st.cassettePath}: ${st.ageDays} days old
+`);
+          }
+        }
+        return report.passed ? 0 : 1;
+      }
+      case "timeline":
+      case "inspect": {
+        const casFile = positionals[0];
+        if (!casFile) {
+          process.stderr.write(
+            `Error: agentvcr ${command} <file.agentvcr.json> [--html|-o timeline.html]
+`
+          );
+          return 2;
+        }
+        const cassette = loadCassetteFile(casFile);
+        const htmlOut = typeof flags.html === "string" ? flags.html : typeof flags.out === "string" && flags.out ? flags.out : command === "timeline" ? `${casFile.replace(/\.agentvcr\.json$|\.json$/i, "")}.timeline.html` : void 0;
+        if (htmlOut) {
+          const html = renderCassetteHtmlTimeline(cassette);
+          const resolvedHtml = resolve2(htmlOut);
+          mkdirSync3(dirname4(resolvedHtml), { recursive: true });
+          writeFileSync2(resolvedHtml, html, "utf8");
+          if (flags.json) {
+            process.stdout.write(
+              JSON.stringify(
+                {
+                  cassette: cassette.name,
+                  htmlPath: resolvedHtml,
+                  httpInteractions: cassette.httpInteractions.length,
+                  mcpExchanges: cassette.mcpExchanges.length
+                },
+                null,
+                2
+              ) + "\n"
+            );
+          } else {
+            process.stdout.write(`Exported HTML cassette timeline to ${resolvedHtml}
+`);
+          }
+          return 0;
+        }
+        if (flags.json) {
+          process.stdout.write(JSON.stringify(cassette, null, 2) + "\n");
+        } else {
+          process.stdout.write(
+            [
+              `Cassette: ${cassette.name} (${cassette.schemaVersion})`,
+              `HTTP/SSE Interactions: ${cassette.httpInteractions.length}`,
+              ...cassette.httpInteractions.map(
+                (h) => `  - [${h.id}] ${h.kind} ${h.request.method} ${h.request.url} -> ${h.response.status}${h.response.reconstructed ? ` (${h.response.chunks?.length ?? 0} chunks, "${h.response.reconstructed.assembledText.slice(0, 60)}")` : ""}`
+              ),
+              `MCP JSON-RPC Exchanges: ${cassette.mcpExchanges.length}`,
+              ...cassette.mcpExchanges.map(
+                (m) => `  - [${m.id}] ${m.transport} ${m.method} (${Math.round(m.durationMs)}ms)`
+              ),
+              ""
+            ].join("\n")
+          );
+        }
+        return 0;
+      }
+      case "diff": {
+        const baseFile = positionals[0];
+        const headFile = positionals[1];
+        if (!baseFile || !headFile) {
+          process.stderr.write("Error: agentvcr diff <base.agentvcr.json> <head.agentvcr.json>\n");
+          return 2;
+        }
+        const rep = compareCassettes(loadCassetteFile(baseFile), loadCassetteFile(headFile));
+        process.stdout.write(
+          flags.json ? JSON.stringify(rep, null, 2) + "\n" : formatCassetteComparisonMarkdown(rep)
+        );
+        return 0;
+      }
+      default:
+        process.stderr.write(`Unknown command: ${command}
+`);
+        printHelp();
+        return 2;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (flags.json) {
+      process.stdout.write(JSON.stringify({ passed: false, error: msg }, null, 2) + "\n");
+    } else {
+      process.stderr.write(`agentvcr error: ${msg}
+`);
+    }
+    return 2;
   }
 }
-var isDirect = typeof process !== "undefined" && Array.isArray(process.argv) && Boolean(process.argv[1]) && (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("/cli.mjs") || process.argv[1].endsWith("/agentvcr"));
-if (isDirect) {
+function isDirectCliExecution(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync2(fileURLToPath(metaUrl)) === realpathSync2(resolve2(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve2(argv1)).href;
+  }
+}
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli().then(
     (code) => {
       process.exitCode = code;
@@ -2749,10 +3098,11 @@ if (isDirect) {
     (err) => {
       process.stderr.write(`Fatal error: ${err instanceof Error ? err.stack ?? err.message : String(err)}
 `);
-      process.exitCode = 1;
+      process.exitCode = 2;
     }
   );
 }
 export {
+  AGENTVCR_VERSION,
   runCli
 };

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { computeRequestFingerprint } from './canonicalizer.js';
 import { createEmptyCassette, saveCassetteFile } from './http-interceptor.js';
@@ -92,7 +92,7 @@ function harHeadersToRecord(list?: HarHeader[]): Record<string, string> {
 }
 
 function splitHarSseTextIntoFrames(rawText: string, totalMs: number): StreamChunkFrame[] {
-  const normalized = rawText.replace(/\r\n/g, '\n');
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const parts = normalized.split('\n\n').filter((p) => p.length > 0);
   if (parts.length <= 1) {
     return [{ offsetMs: Math.max(0, totalMs), encoding: 'utf8', data: rawText }];
@@ -265,7 +265,8 @@ export function migratePollyHarFile(
 function walkHarFiles(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    const st = statSync(full);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       walkHarFiles(full, acc);
     } else if (st.isFile() && entry.toLowerCase().endsWith('.har')) {

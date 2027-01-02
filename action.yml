@@ -29,6 +29,5 @@ runs:
         INPUT_SECRETS: ${{ inputs.fail-on-secrets }}
         INPUT_AGE: ${{ inputs.max-age-days }}
       run: |
-        ARGS=(verify "$INPUT_DIR" --max-age-days "$INPUT_AGE")
-        if [ "$INPUT_SECRETS" = "true" ]; then ARGS+=(--fail-on-secrets); fi
-        node "${{ github.action_path }}/action/cli.mjs" "${ARGS[@]}"
+        set -euo pipefail
+        node "${{ github.action_path }}/action/cli.mjs" verify "$INPUT_DIR" --max-age-days "$INPUT_AGE" --fail-on-secrets="$INPUT_SECRETS"

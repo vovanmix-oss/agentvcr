@@ -9,6 +9,7 @@ import {
 } from './http-interceptor.js';
 import { computeMcpParamsHash } from './mcp-vcr.js';
 import { CassetteScrubber, resolveSafeCassettePath } from './security.js';
+import { parseSseEventsFromText } from './sse-stream.js';
 import type {
   AgentVcrCassetteFile,
   McpJsonRpcMessage,
@@ -122,7 +123,7 @@ export class McpStreamableHttpVcr {
       await new Promise<void>((r) => srv.close(() => r()));
     }
     if (this.dirty) {
-      saveCassetteFile(this.cassettePath, this.cassette);
+      saveCassetteFile(this.cassettePath, this.cassette, { touchUpdatedAt: true });
       this.dirty = false;
     }
   }
@@ -179,7 +180,27 @@ export class McpStreamableHttpVcr {
       for await (const c of req) {
         chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
       }
-      const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as McpJsonRpcMessage;
+      let msg: McpJsonRpcMessage;
+      try {
+        const parsedBody: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+          throw new SyntaxError('JSON-RPC body must be a JSON object');
+        }
+        msg = parsedBody as McpJsonRpcMessage;
+      } catch (parseErr) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32700,
+              message: `Parse error: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+            },
+          }),
+        );
+        return;
+      }
       const method = msg.method ?? 'unknown';
       const { canonicalParams, hash } = computeMcpParamsHash(method, msg.params);
       const acceptsSse = String(req.headers.accept ?? '').includes('text/event-stream');
@@ -282,13 +303,15 @@ export class McpStreamableHttpVcr {
         await upRes.text();
       } else if (ct.includes('text/event-stream')) {
         const rawSse = await upRes.text();
-        for (const block of rawSse.replace(/\r\n/g, '\n').split('\n\n')) {
-          const dataLines = block
-            .split('\n')
-            .filter((l) => l.startsWith('data:'))
-            .map((l) => l.slice(5).trim());
-          if (dataLines.length === 0) continue;
-          const parsed = JSON.parse(dataLines.join('\n')) as McpJsonRpcMessage;
+        for (const ev of parseSseEventsFromText(rawSse)) {
+          const payload = ev.data.trim();
+          if (!payload || payload === '[DONE]') continue;
+          let parsed: McpJsonRpcMessage;
+          try {
+            parsed = JSON.parse(payload) as McpJsonRpcMessage;
+          } catch {
+            continue;
+          }
           if (parsed.id !== undefined && parsed.id !== null) {
             rpcResp = parsed;
           } else {

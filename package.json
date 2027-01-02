@@ -29,16 +29,18 @@
     "llms.txt"
   ],
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=20.0.0"
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --format=cjs --outfile=dist/index.cjs && esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=action/cli.mjs",
+    "build": "tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --packages=external --outfile=dist/index.cjs && esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=action/cli.mjs",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:e2e": "node scripts/real-scenarios-e2e.mjs",
-    "test:py": "PYTHONPATH=python pytest python/tests"
+    "test:py": "PYTHONPATH=python pytest python/tests --cov=python/agentvcr --cov-branch --cov-fail-under=85",
+    "verify:wild": "node scripts/verify-wild-corpus.mjs"
   },
   "repository": {
     "type": "git",
@@ -65,8 +67,11 @@
     "cassette"
   ],
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.11.0",
     "@types/node": "^22.13.10",
+    "@vitest/coverage-v8": "^3.0.8",
     "esbuild": "^0.25.1",
+    "fast-check": "^3.23.2",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"
   }

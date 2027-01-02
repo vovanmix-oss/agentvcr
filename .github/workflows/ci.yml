@@ -5,12 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ['20', '22']
+        node-version: ['20', '22', '24']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,10 +22,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - run: pip install pytest
-      - run: npm install --no-save
+      - run: pip install pytest pytest-cov hypothesis build
+      - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+      - name: Verify action/cli.mjs bundle has zero drift
+        run: git diff --exit-code action/cli.mjs
+      - run: npm run test:coverage
       - run: npm run test:py
       - run: npm run test:e2e
+      - run: npm run verify:wild
+      - name: Verify clean npm tarball & Python wheel manifests
+        run: |
+          npm pack --dry-run
+          python -m build --wheel --outdir /tmp/agentvcr-wheel
+          python -c "import zipfile, glob; z=zipfile.ZipFile(glob.glob('/tmp/agentvcr-wheel/*.whl')[0]); names=z.namelist(); assert any(n.startswith('agentvcr/') for n in names); assert not any('tests' in n or n.endswith('.pyc') for n in names)"

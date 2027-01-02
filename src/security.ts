@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import type {
   AgentVcrCassetteFile,
@@ -11,12 +11,12 @@ import type {
  * Security Layer for AgentVCR:
  * 1. CVE-2026-19897 Defense-in-Depth Path Containment (`resolveSafeCassettePath` &
  *    `sanitizeRecordingSlug`) — blocks directory traversal (`../`), null bytes,
- *    Windows drive/UNC injections, and symlink escapes when deriving cassette paths
- *    from test titles or legacy Polly.JS `_pollyjs` / HAR metadata.
+ *    Windows drive/UNC injections, and file/directory symlink escapes when deriving
+ *    cassette paths from test titles or legacy Polly.JS `_pollyjs` / HAR metadata.
  * 2. Cross-Chunk Streaming Secret Scrubber (`CassetteScrubber`) — reassembles
- *    chunked SSE/NDJSON payloads before scrubbing API keys/tokens so secrets split
- *    across network packet boundaries never leak into `.agentvcr.json` cassettes,
- *    then re-slices cleanly along original chunk lengths.
+ *    contiguous UTF-8 SSE/NDJSON payloads before scrubbing API keys/tokens so secrets
+ *    split across network packet boundaries never leak into `.agentvcr.json` cassettes,
+ *    then re-slices cleanly along newline and UTF-16 surrogate-pair-safe boundaries.
  */
 
 const DEFAULT_SENSITIVE_HEADERS = new Set([
@@ -46,13 +46,84 @@ const DEFAULT_SENSITIVE_QUERY_PARAMS = new Set([
   'client_secret',
 ]);
 
-const SECRET_RULES: ReadonlyArray<{ name: string; placeholder: string; regex: RegExp }> = [
-  {
-    name: 'PEM_PRIVATE_KEY',
-    placeholder: '<REDACTED:PEM_PRIVATE_KEY>',
-    regex:
-      /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g,
-  },
+// Unambiguous credential field names safe to redact on string values inside arbitrary JSON bodies
+// (excludes generic words like `key` or `token` so MCP tool JSON Schemas are not clobbered)
+const UNAMBIGUOUS_JSON_SECRET_KEYS = new Set([
+  ...DEFAULT_SENSITIVE_HEADERS,
+  'api_key',
+  'apikey',
+  'access_token',
+  'x-amz-signature',
+  'client_secret',
+]);
+
+const PEM_KEY_TYPES = ['RSA ', 'EC ', 'OPENSSH ', 'DSA ', 'ENCRYPTED ', ''];
+
+/**
+ * Linear O(N) PEM private key detector/replacer immune to quadratic backtracking on
+ * inputs with hundreds of unclosed `-----BEGIN PRIVATE KEY-----` markers.
+ */
+function replaceOrFindPemBlocks(
+  text: string,
+  onMatch?: (hit: string) => void,
+): string {
+  let cursor = 0;
+  let out = '';
+  const beginPrefix = '-----BEGIN ';
+  const privateSuffix = 'PRIVATE KEY-----';
+
+  while (cursor < text.length) {
+    const bIdx = text.indexOf(beginPrefix, cursor);
+    if (bIdx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    out += text.slice(cursor, bIdx);
+
+    let matchedType: string | null = null;
+    for (const kt of PEM_KEY_TYPES) {
+      const candidateHeader = `${beginPrefix}${kt}${privateSuffix}`;
+      if (text.startsWith(candidateHeader, bIdx)) {
+        matchedType = kt;
+        break;
+      }
+    }
+
+    if (matchedType === null) {
+      out += beginPrefix;
+      cursor = bIdx + beginPrefix.length;
+      continue;
+    }
+
+    const headerLen = `${beginPrefix}${matchedType}${privateSuffix}`.length;
+    const footer = `-----END ${matchedType}${privateSuffix}`;
+    const nextBegin = text.indexOf(beginPrefix, bIdx + headerLen);
+    const fIdx = text.indexOf(footer, bIdx + headerLen);
+
+    if (fIdx === -1) {
+      // No matching END marker anywhere in the rest of the string: emit remaining text in O(1) and stop!
+      out += text.slice(bIdx);
+      break;
+    }
+
+    if (nextBegin !== -1 && nextBegin < fIdx) {
+      // Unclosed BEGIN followed by another BEGIN before END: advance past this header without rescanning to EOF
+      out += text.slice(bIdx, nextBegin);
+      cursor = nextBegin;
+      continue;
+    }
+
+    const endPos = fIdx + footer.length;
+    const hit = text.slice(bIdx, endPos);
+    onMatch?.(hit);
+    out += '<REDACTED:PEM_PRIVATE_KEY>';
+    cursor = endPos;
+  }
+
+  return out;
+}
+
+const REGEX_SECRET_RULES: ReadonlyArray<{ name: string; placeholder: string; regex: RegExp }> = [
   {
     name: 'ANTHROPIC_API_KEY',
     placeholder: '<REDACTED:ANTHROPIC_KEY>',
@@ -95,6 +166,19 @@ const SECRET_RULES: ReadonlyArray<{ name: string; placeholder: string; regex: Re
   },
 ];
 
+function isOutsideRelative(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+function pathOrSymlinkExists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Converts an arbitrary test title or Polly.JS recording name into a safe single-segment
  * or multi-segment relative slug guaranteed to contain zero `..`, leading `/`, drive
@@ -108,7 +192,6 @@ export function sanitizeRecordingSlug(rawName: string): string {
     throw new Error('SecurityError: Null byte detected in cassette recording name');
   }
 
-  // Reject explicit traversal patterns outright when passed as recording slugs
   const normalizedSlashes = rawName.replace(/\\/g, '/');
   const rawSegments = normalizedSlashes.split('/').filter((s) => s.length > 0);
   if (
@@ -139,7 +222,7 @@ export function sanitizeRecordingSlug(rawName: string): string {
 
 /**
  * Resolves a target cassette path and strictly verifies containment inside `rootDir`
- * (when `rootDir` is supplied), preventing symlink escapes and `../` traversal writes.
+ * (when `rootDir` is supplied), preventing file/directory symlink escapes and `../` traversal writes.
  */
 export function resolveSafeCassettePath(targetPath: string, rootDir?: string): string {
   if (!targetPath || targetPath.includes('\0')) {
@@ -154,35 +237,41 @@ export function resolveSafeCassettePath(targetPath: string, rootDir?: string): s
   mkdirSync(resolvedRoot, { recursive: true });
   const realRoot = realpathSync(resolvedRoot);
 
-  if (isAbsolute(targetPath)) {
-    const normTarget = resolve(targetPath);
-    const rel = relative(realRoot, normTarget);
-    if (rel.startsWith('..') || isAbsolute(rel)) {
-      throw new Error(
-        `SecurityError (CVE-2026-19897 guard): Cassette path "${targetPath}" escapes root "${realRoot}"`,
-      );
-    }
-    return normTarget;
-  }
+  const candidate = isAbsolute(targetPath)
+    ? resolve(targetPath)
+    : resolve(realRoot, normalize(targetPath));
 
-  // Relative path under rootDir: verify no `..` escape before and after symlink resolution
-  const candidate = resolve(realRoot, normalize(targetPath));
   const relCandidate = relative(realRoot, candidate);
-  if (relCandidate === '' || relCandidate.startsWith(`..${sep}`) || relCandidate === '..' || isAbsolute(relCandidate)) {
+  if (relCandidate === '' || isOutsideRelative(relCandidate)) {
     throw new Error(
-      `SecurityError (CVE-2026-19897 guard): Relative cassette path "${targetPath}" escapes root "${realRoot}"`,
+      `SecurityError (CVE-2026-19897 guard): Cassette path "${targetPath}" escapes root "${realRoot}"`,
     );
   }
 
-  // Verify closest existing ancestor directory resolves inside realRoot (blocks symlink escape!)
-  let ancestor = dirname(candidate);
-  while (!existsSync(ancestor) && ancestor !== dirname(ancestor)) {
-    ancestor = dirname(ancestor);
+  // Walk up from `candidate` itself (catching file-level symlinks at `candidate` as well as directory symlinks!)
+  let probe = candidate;
+  while (!pathOrSymlinkExists(probe) && probe !== dirname(probe)) {
+    probe = dirname(probe);
   }
-  if (existsSync(ancestor)) {
-    const realAncestor = realpathSync(ancestor);
-    const relAnc = relative(realRoot, realAncestor);
-    if (relAnc.startsWith(`..${sep}`) || relAnc === '..' || isAbsolute(relAnc)) {
+  if (pathOrSymlinkExists(probe)) {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(probe);
+    } catch {
+      // Dangling symlink at probe: resolve symlink target parent or reject outright!
+      throw new Error(
+        `SecurityError (CVE-2026-19897 guard): Dangling symlink escape detected under "${targetPath}"`,
+      );
+    }
+    const relReal = relative(realRoot, realTarget);
+    if (isOutsideRelative(relReal)) {
+      throw new Error(
+        `SecurityError (CVE-2026-19897 guard): Symlink escape detected under "${targetPath}"`,
+      );
+    }
+  } else if (existsSync(dirname(candidate))) {
+    const realDir = realpathSync(dirname(candidate));
+    if (isOutsideRelative(relative(realRoot, realDir))) {
       throw new Error(
         `SecurityError (CVE-2026-19897 guard): Symlink escape detected under "${targetPath}"`,
       );
@@ -192,22 +281,49 @@ export function resolveSafeCassettePath(targetPath: string, rootDir?: string): s
   return candidate;
 }
 
+function snapSafeSplitIndex(str: string, cursor: number, rawEnd: number): number {
+  let end = Math.max(cursor + 1, Math.min(str.length, rawEnd));
+  if (end >= str.length) return str.length;
+
+  // Prefer a nearby SSE event boundary (`\n\n`) or newline (`\n`) within +/- 32 chars
+  const windowStart = Math.max(cursor + 1, end - 32);
+  const windowEnd = Math.min(str.length, end + 32);
+  const slice = str.slice(windowStart, windowEnd);
+  const doubleNl = slice.indexOf('\n\n');
+  if (doubleNl !== -1) {
+    end = windowStart + doubleNl + 2;
+  } else {
+    const singleNl = slice.indexOf('\n');
+    if (singleNl !== -1) {
+      end = windowStart + singleNl + 1;
+    }
+  }
+
+  // Never split in the middle of a UTF-16 surrogate pair (high 0xD800..0xDBFF, low 0xDC00..0xDFFF)
+  if (end < str.length) {
+    const prevCode = str.charCodeAt(end - 1);
+    const nextCode = str.charCodeAt(end);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+      end++;
+    }
+  }
+  return end;
+}
+
 export class CassetteScrubber {
   readonly enabled: boolean;
   private readonly sensitiveHeaders: Set<string>;
   private readonly sensitiveQueryParams: Set<string>;
+  private readonly jsonSecretKeys: Set<string>;
   private readonly customPatterns: Array<{ name: string; placeholder: string; regex: RegExp }>;
 
   constructor(options: ScrubberOptions = {}) {
     this.enabled = options.enabled ?? true;
-    this.sensitiveHeaders = new Set([
-      ...DEFAULT_SENSITIVE_HEADERS,
-      ...(options.redactHeaders ?? []).map((h) => h.toLowerCase()),
-    ]);
-    this.sensitiveQueryParams = new Set([
-      ...DEFAULT_SENSITIVE_QUERY_PARAMS,
-      ...(options.redactQueryParams ?? []).map((q) => q.toLowerCase()),
-    ]);
+    const extraHeaders = (options.redactHeaders ?? []).map((h) => h.toLowerCase());
+    const extraQuery = (options.redactQueryParams ?? []).map((q) => q.toLowerCase());
+    this.sensitiveHeaders = new Set([...DEFAULT_SENSITIVE_HEADERS, ...extraHeaders]);
+    this.sensitiveQueryParams = new Set([...DEFAULT_SENSITIVE_QUERY_PARAMS, ...extraQuery]);
+    this.jsonSecretKeys = new Set([...UNAMBIGUOUS_JSON_SECRET_KEYS, ...extraHeaders, ...extraQuery]);
     this.customPatterns = (options.customSecretPatterns ?? []).map((p) => ({
       name: p.name,
       placeholder: `<REDACTED:${p.name}>`,
@@ -226,7 +342,7 @@ export class CassetteScrubber {
           mutated = true;
         }
       }
-      return mutated ? parsed.toString() : rawUrl;
+      return this.scrubText(mutated ? parsed.toString() : rawUrl);
     } catch {
       return this.scrubText(rawUrl);
     }
@@ -236,118 +352,163 @@ export class CassetteScrubber {
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(headers)) {
       const lower = k.toLowerCase();
-      if (this.enabled && this.sensitiveHeaders.has(lower)) {
-        out[lower] = '<REDACTED>';
-      } else {
-        out[lower] = this.enabled ? this.scrubText(v) : v;
-      }
+      const scrubbedVal =
+        this.enabled && this.sensitiveHeaders.has(lower)
+          ? '<REDACTED>'
+          : this.enabled
+            ? this.scrubText(v)
+            : v;
+      Object.defineProperty(out, lower, {
+        value: scrubbedVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
 
   scrubText(text: string): string {
     if (!this.enabled || !text) return text;
-    let current = text;
-    for (const rule of [...SECRET_RULES, ...this.customPatterns]) {
+    let current = replaceOrFindPemBlocks(text);
+    for (const rule of [...REGEX_SECRET_RULES, ...this.customPatterns]) {
       current = current.replace(rule.regex, rule.placeholder);
     }
     return current;
   }
 
   /**
-   * Reassembles UTF-8 stream chunks into a single string, scrubs secrets that may
-   * straddle a chunk boundary (e.g. chunk 1 ends with `sk-proj-abc`, chunk 2 starts
-   * with `def1234567890...`), and re-slices back into chunk frames preserving original
-   * timing offsets and approximate chunk sizes!
+   * Reassembles contiguous runs of UTF-8 stream chunks, scrubs secrets that may
+   * straddle a chunk boundary, and re-slices back into chunk frames along newline and
+   * UTF-16 surrogate-pair-safe boundaries while preserving base64 binary frames untouched.
    */
   scrubStreamChunks(chunks: StreamChunkFrame[]): StreamChunkFrame[] {
     if (!this.enabled || chunks.length === 0) return chunks;
 
-    // If any chunk is binary base64, scrub UTF-8 chunks individually
-    if (chunks.some((c) => c.encoding === 'base64')) {
-      return chunks.map((c) =>
-        c.encoding === 'utf8' ? { ...c, data: this.scrubText(c.data) } : c,
-      );
-    }
-
-    const fullOriginal = chunks.map((c) => c.data).join('');
-    const fullScrubbed = this.scrubText(fullOriginal);
-
-    if (fullScrubbed === fullOriginal) {
-      return chunks;
-    }
-
-    // Re-partition `fullScrubbed` proportionally across original chunk lengths
-    // while preferring newline boundaries when available so SSE frame integrity stays clean
-    const totalOrigLen = Math.max(1, fullOriginal.length);
-    const totalNewLen = fullScrubbed.length;
     const out: StreamChunkFrame[] = [];
-    let cursor = 0;
+    let idx = 0;
+    while (idx < chunks.length) {
+      if (chunks[idx]!.encoding === 'base64') {
+        out.push(chunks[idx]!);
+        idx++;
+        continue;
+      }
 
-    for (let i = 0; i < chunks.length; i++) {
-      const frame = chunks[i]!;
-      if (i === chunks.length - 1) {
-        out.push({
-          offsetMs: frame.offsetMs,
-          encoding: 'utf8',
-          data: fullScrubbed.slice(cursor),
-        });
-      } else {
-        const targetLen = Math.max(
-          1,
-          Math.round((frame.data.length / totalOrigLen) * totalNewLen),
-        );
-        const end = Math.min(totalNewLen, cursor + targetLen);
-        out.push({
-          offsetMs: frame.offsetMs,
-          encoding: 'utf8',
-          data: fullScrubbed.slice(cursor, end),
-        });
-        cursor = end;
+      const runStart = idx;
+      while (idx < chunks.length && chunks[idx]!.encoding === 'utf8') {
+        idx++;
+      }
+      const run = chunks.slice(runStart, idx);
+      const fullOriginal = run.map((c) => c.data).join('');
+      const fullScrubbed = this.scrubText(fullOriginal);
+
+      if (fullScrubbed === fullOriginal) {
+        out.push(...run);
+        continue;
+      }
+
+      const totalOrigLen = Math.max(1, fullOriginal.length);
+      const totalNewLen = fullScrubbed.length;
+      let cursor = 0;
+
+      for (let i = 0; i < run.length; i++) {
+        const frame = run[i]!;
+        if (i === run.length - 1 || cursor >= totalNewLen) {
+          out.push({
+            offsetMs: frame.offsetMs,
+            encoding: 'utf8',
+            data: fullScrubbed.slice(cursor),
+          });
+          cursor = totalNewLen;
+        } else {
+          const targetLen = Math.max(1, Math.round((frame.data.length / totalOrigLen) * totalNewLen));
+          const end = snapSafeSplitIndex(fullScrubbed, cursor, cursor + targetLen);
+          out.push({
+            offsetMs: frame.offsetMs,
+            encoding: 'utf8',
+            data: fullScrubbed.slice(cursor, end),
+          });
+          cursor = end;
+        }
       }
     }
+
     return out;
   }
 
-  scrubJsonValue<T>(val: T): T {
+  scrubJsonValue<T>(val: T, seen = new WeakSet<object>()): T {
     if (!this.enabled || val === null || val === undefined) return val;
     if (typeof val === 'string') {
       return this.scrubText(val) as unknown as T;
     }
+    if (typeof val !== 'object') {
+      return val;
+    }
+    if (seen.has(val as object)) {
+      return '[Circular]' as unknown as T;
+    }
+    seen.add(val as object);
+
     if (Array.isArray(val)) {
-      return val.map((item) => this.scrubJsonValue(item)) as unknown as T;
+      return val.map((item) => this.scrubJsonValue(item, seen)) as unknown as T;
     }
-    if (typeof val === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-        if (this.sensitiveHeaders.has(k.toLowerCase()) || this.sensitiveQueryParams.has(k.toLowerCase())) {
-          out[k] = '<REDACTED>';
-        } else {
-          out[k] = this.scrubJsonValue(v);
-        }
+
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      let nextVal: unknown;
+      if (typeof v === 'string' && this.jsonSecretKeys.has(k.toLowerCase())) {
+        nextVal = '<REDACTED>';
+      } else {
+        nextVal = this.scrubJsonValue(v, seen);
       }
-      return out as T;
+      Object.defineProperty(out, k, {
+        value: nextVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
-    return val;
+    return out as T;
   }
 }
 
 /**
- * Scans an existing cassette object for any unredacted credentials (`agentvcr verify --fail-on-secrets`).
+ * Scans an existing cassette object across all HTTP, fingerprint, header, stream,
+ * reconstructed summary, and MCP notification/request/response surfaces for unredacted credentials.
  */
 export function auditCassetteForSecrets(
   cassette: AgentVcrCassetteFile,
   cassettePath: string,
+  customSecretPatterns?: Array<{ name: string; regex: RegExp }>,
 ): SecretAuditFinding[] {
   const findings: SecretAuditFinding[] = [];
+  const rules: Array<{ name: string; regex: RegExp }> = [
+    ...REGEX_SECRET_RULES.map((r) => ({ name: r.name, regex: r.regex })),
+    ...(customSecretPatterns ?? []),
+  ];
 
-  const scanString = (text: string, location: string): void => {
+  const scanString = (text: string | undefined, location: string): void => {
     if (!text) return;
-    for (const rule of SECRET_RULES) {
-      const rx = new RegExp(rule.regex.source, rule.regex.flags);
+    replaceOrFindPemBlocks(text, (hit) => {
+      if (!hit.includes('<REDACTED')) {
+        findings.push({
+          cassettePath,
+          location,
+          ruleName: 'PEM_PRIVATE_KEY',
+          preview: `${hit.slice(0, 15)}...`,
+        });
+      }
+    });
+    for (const rule of rules) {
+      const baseFlags = rule.regex.flags.includes('g') ? rule.regex.flags : `${rule.regex.flags}g`;
+      const rx = new RegExp(rule.regex.source, baseFlags);
       let m: RegExpExecArray | null;
       while ((m = rx.exec(text)) !== null) {
         const hit = m[0];
+        if (!hit) {
+          rx.lastIndex++;
+          continue;
+        }
         if (hit.includes('<REDACTED')) continue;
         findings.push({
           cassettePath,
@@ -362,8 +523,15 @@ export function auditCassetteForSecrets(
   cassette.httpInteractions.forEach((entry, idx) => {
     scanString(entry.request.url, `httpInteractions[${idx}].request.url`);
     scanString(entry.request.bodyText, `httpInteractions[${idx}].request.bodyText`);
-    for (const [hk, hv] of Object.entries(entry.request.headers)) {
+    for (const [hk, hv] of Object.entries(entry.request.headers ?? {})) {
       scanString(hv, `httpInteractions[${idx}].request.headers.${hk}`);
+    }
+    if (entry.fingerprint) {
+      scanString(entry.fingerprint.canonicalUrl, `httpInteractions[${idx}].fingerprint.canonicalUrl`);
+      scanString(entry.fingerprint.canonicalBodyText, `httpInteractions[${idx}].fingerprint.canonicalBodyText`);
+    }
+    for (const [hk, hv] of Object.entries(entry.response.headers ?? {})) {
+      scanString(hv, `httpInteractions[${idx}].response.headers.${hk}`);
     }
     if (entry.response.bodyText) {
       scanString(entry.response.bodyText, `httpInteractions[${idx}].response.bodyText`);
@@ -375,10 +543,22 @@ export function auditCassetteForSecrets(
         .join('');
       scanString(joined, `httpInteractions[${idx}].response.chunks`);
     }
+    if (entry.response.reconstructed) {
+      scanString(
+        JSON.stringify(entry.response.reconstructed),
+        `httpInteractions[${idx}].response.reconstructed`,
+      );
+    }
   });
 
   cassette.mcpExchanges.forEach((ex, idx) => {
     scanString(JSON.stringify(ex.request), `mcpExchanges[${idx}].request`);
+    if (ex.canonicalParams !== undefined) {
+      scanString(JSON.stringify(ex.canonicalParams), `mcpExchanges[${idx}].canonicalParams`);
+    }
+    if (ex.notifications && ex.notifications.length > 0) {
+      scanString(JSON.stringify(ex.notifications), `mcpExchanges[${idx}].notifications`);
+    }
     if (ex.response) {
       scanString(JSON.stringify(ex.response), `mcpExchanges[${idx}].response`);
     }

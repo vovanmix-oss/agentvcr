@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import hashlib
+import http
 import io
 import json
 import os
@@ -44,7 +46,32 @@ _SENSITIVE_HEADERS = {
     "openai-api-key",
     "cookie",
     "set-cookie",
+    "x-auth-token",
+    "x-access-token",
 }
+
+_SENSITIVE_QUERY_PARAMS = {
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "auth",
+    "signature",
+    "sig",
+    "x-amz-signature",
+    "client_secret",
+}
+
+_UNAMBIGUOUS_JSON_SECRET_KEYS = _SENSITIVE_HEADERS | {
+    "api_key",
+    "apikey",
+    "access_token",
+    "x-amz-signature",
+    "client_secret",
+}
+
+_PEM_KEY_TYPES = ("RSA ", "EC ", "OPENSSH ", "DSA ", "ENCRYPTED ", "")
 
 _SECRET_RULES = [
     ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-api03-[A-Za-z0-9_-]{16,}\b")),
@@ -52,12 +79,61 @@ _SECRET_RULES = [
     ("GOOGLE_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("GITHUB_TOKEN", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,})\b")),
     ("AWS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("STRIPE_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{16,}\b")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
     ("BEARER_TOKEN", re.compile(r"\bBearer\s+(?!<REDACTED)[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE)),
 ]
 
 
+def _scrub_pem_blocks_linear(text: str) -> str:
+    """Linear O(N) PEM private-key scrubber matching Node replaceOrFindPemBlocks."""
+    cursor = 0
+    out: list[str] = []
+    begin_prefix = "-----BEGIN "
+    private_suffix = "PRIVATE KEY-----"
+    n = len(text)
+
+    while cursor < n:
+        b_idx = text.find(begin_prefix, cursor)
+        if b_idx == -1:
+            out.append(text[cursor:])
+            break
+        out.append(text[cursor:b_idx])
+
+        matched_type: str | None = None
+        for kt in _PEM_KEY_TYPES:
+            header = f"{begin_prefix}{kt}{private_suffix}"
+            if text.startswith(header, b_idx):
+                matched_type = kt
+                break
+
+        if matched_type is None:
+            out.append(begin_prefix)
+            cursor = b_idx + len(begin_prefix)
+            continue
+
+        header_len = len(f"{begin_prefix}{matched_type}{private_suffix}")
+        footer = f"-----END {matched_type}{private_suffix}"
+        next_begin = text.find(begin_prefix, b_idx + header_len)
+        f_idx = text.find(footer, b_idx + header_len)
+
+        if f_idx == -1:
+            out.append(text[b_idx:])
+            break
+
+        if next_begin != -1 and next_begin < f_idx:
+            out.append(text[b_idx:next_begin])
+            cursor = next_begin
+            continue
+
+        out.append("<REDACTED:PEM_PRIVATE_KEY>")
+        cursor = f_idx + len(footer)
+
+    return "".join(out)
+
+
 def sanitize_recording_slug(raw_name: str) -> str:
-    if not raw_name or "\x00" in raw_name:
+    if not raw_name or not isinstance(raw_name, str) or "\x00" in raw_name:
         raise ValueError("SecurityError (CVE-2026-19897 guard): invalid recording name")
     norm = raw_name.replace("\\", "/")
     parts = [p for p in norm.split("/") if p]
@@ -69,27 +145,92 @@ def sanitize_recording_slug(raw_name: str) -> str:
 
 
 class CassetteScrubber:
-    def __init__(self, *, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        redact_headers: list[str] | None = None,
+        redact_query_params: list[str] | None = None,
+        custom_secret_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    ) -> None:
         self.enabled = enabled
+        extra_h = {h.lower() for h in (redact_headers or [])}
+        extra_q = {q.lower() for q in (redact_query_params or [])}
+        self._sensitive_headers = _SENSITIVE_HEADERS | extra_h
+        self._sensitive_query_params = _SENSITIVE_QUERY_PARAMS | extra_q
+        self._json_secret_keys = _UNAMBIGUOUS_JSON_SECRET_KEYS | extra_h | extra_q
+        self._rules = list(_SECRET_RULES) + list(custom_secret_patterns or [])
 
     def scrub_text(self, text: str) -> str:
         if not self.enabled or not text:
             return text
-        cur = text
-        for name, rx in _SECRET_RULES:
+        cur = _scrub_pem_blocks_linear(text)
+        for name, rx in self._rules:
             repl = "Bearer <REDACTED:BEARER_TOKEN>" if name == "BEARER_TOKEN" else f"<REDACTED:{name}>"
             cur = rx.sub(repl, cur)
         return cur
+
+    def scrub_url(self, raw_url: str) -> str:
+        if not self.enabled or not raw_url:
+            return raw_url
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+            if not parsed.scheme:
+                return self.scrub_text(raw_url)
+            pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            mutated = False
+            new_pairs: list[tuple[str, str]] = []
+            for k, v in pairs:
+                if k.lower() in self._sensitive_query_params:
+                    new_pairs.append((k, "<REDACTED>"))
+                    mutated = True
+                else:
+                    new_pairs.append((k, v))
+            if not mutated:
+                return self.scrub_text(raw_url)
+            new_query = urllib.parse.urlencode(new_pairs)
+            rebuilt = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+            return self.scrub_text(rebuilt)
+        except Exception:
+            return self.scrub_text(raw_url)
 
     def scrub_headers(self, headers: dict[str, str]) -> dict[str, str]:
         out: dict[str, str] = {}
         for k, v in headers.items():
             lk = k.lower()
-            if self.enabled and lk in _SENSITIVE_HEADERS:
+            if self.enabled and lk in self._sensitive_headers:
                 out[lk] = "<REDACTED>"
             else:
                 out[lk] = self.scrub_text(str(v))
         return out
+
+    def scrub_json_value(self, val: Any) -> Any:
+        if not self.enabled or val is None:
+            return val
+        if isinstance(val, str):
+            return self.scrub_text(val)
+        if isinstance(val, list):
+            return [self.scrub_json_value(item) for item in val]
+        if isinstance(val, dict):
+            out: dict[str, Any] = {}
+            for k, v in val.items():
+                if isinstance(v, str) and k.lower() in self._json_secret_keys:
+                    out[k] = "<REDACTED>"
+                else:
+                    out[k] = self.scrub_json_value(v)
+            return out
+        return val
+
+
+def _encode_uri_component(val: str) -> str:
+    """Matches ECMAScript encodeURIComponent byte-for-byte (safe: -_.!~*'())."""
+    return urllib.parse.quote(val, safe="-_.!~*'()")
+
+
+def _utf16_sort_key(s: str) -> tuple[int, ...]:
+    """Matches JavaScript UTF-16 code-unit lexicographical comparison (< / >)."""
+    raw = s.encode("utf-16-le")
+    return tuple(int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2))
 
 
 def _alpha_rename_tool_ids(node: Any) -> Any:
@@ -126,37 +267,91 @@ def _alpha_rename_tool_ids(node: Any) -> Any:
     return walk(node)
 
 
-def _strip_and_sort(node: Any, prefix: str = "") -> Any:
+def _normalize_js_number(val: Any) -> Any:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, float):
+        if val == 0.0:
+            return 0
+        if val.is_integer() and abs(val) < 9007199254740992:
+            return int(val)
+    return val
+
+
+def _strip_and_sort(node: Any, prefix: str = "", ignored_paths: set[str] | None = None) -> Any:
+    ignored = ignored_paths if ignored_paths is not None else _IGNORED_JSON_PATHS
     if isinstance(node, list):
-        return [_strip_and_sort(x, prefix) for x in node]
+        return [_strip_and_sort(x, prefix, ignored) for x in node]
     if isinstance(node, dict):
         out: dict[str, Any] = {}
-        for k in sorted(node.keys()):
+        for k in sorted(node.keys(), key=_utf16_sort_key):
             full = f"{prefix}.{k}" if prefix else k
-            if full in _IGNORED_JSON_PATHS or k in _IGNORED_JSON_PATHS:
+            if full in ignored or f"*.{k}" in ignored:
                 continue
             if not prefix and k == "id" and node.get("jsonrpc") == "2.0":
                 continue
-            if node[k] is not None:
-                out[k] = _strip_and_sort(node[k], full)
+            # Preserve JSON `null` (`None`) identically to Node `JSON.stringify`!
+            out[k] = _strip_and_sort(node[k], full, ignored)
         return out
-    return node
+    return _normalize_js_number(node)
 
 
-def canonicalize_url(raw_url: str, scope: str = "full") -> str:
-    parsed = urllib.parse.urlsplit(raw_url)
+def detect_llm_dialect(url_str: str, parsed_body: Any = None) -> str:
+    parsed = urllib.parse.urlsplit(url_str)
+    lower = (parsed.path or url_str).lower()
+    if lower.endswith("/chat/completions"):
+        return "openai-chat"
+    if lower.endswith("/responses"):
+        return "openai-responses"
+    if lower.endswith("/embeddings"):
+        return "openai-embeddings"
+    if lower.endswith("/v1/messages") or lower.endswith("/messages"):
+        if isinstance(parsed_body, dict) and "max_tokens" in parsed_body:
+            return "anthropic-messages"
+    if ":generatecontent" in lower or ":streamgeneratecontent" in lower:
+        return "gemini-generate"
+    if isinstance(parsed_body, dict) and parsed_body.get("jsonrpc") == "2.0":
+        return "mcp-jsonrpc"
+    return "generic-http"
+
+
+def canonicalize_url(
+    raw_url: str,
+    scope: str = "full",
+    ignore_query_params: set[str] | None = None,
+) -> str:
+    trimmed = raw_url.strip()
+    ignored = _IGNORED_QUERY_PARAMS | {p.lower() for p in (ignore_query_params or set())}
+    is_relative = trimmed.startswith("/")
+    parsed = urllib.parse.urlsplit(f"http://agentvcr.local{trimmed}" if is_relative else trimmed)
+    if not parsed.scheme and not is_relative:
+        if scope == "pathname-only":
+            return trimmed.split("?", 1)[0]
+        return trimmed
+
+    path = parsed.path or "/"
     if scope == "pathname-only":
-        return parsed.path
+        return path
+
     pairs = [
         (k, v)
         for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        if k.lower() not in _IGNORED_QUERY_PARAMS
+        if k.lower() not in ignored
     ]
-    pairs.sort()
-    qs = "?" + urllib.parse.urlencode(pairs) if pairs else ""
-    if scope == "pathname-and-query":
-        return f"{parsed.path}{qs}"
-    return f"{parsed.scheme}://{parsed.netloc.lower()}{parsed.path}{qs}"
+    pairs.sort(key=lambda kv: (_utf16_sort_key(kv[0]), _utf16_sort_key(kv[1])))
+    qs = (
+        "?" + "&".join(f"{_encode_uri_component(k)}={_encode_uri_component(v)}" for k, v in pairs)
+        if pairs
+        else ""
+    )
+    if scope == "pathname-and-query" or is_relative:
+        return f"{path}{qs}"
+
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if (scheme == "http" and netloc.endswith(":80")) or (scheme == "https" and netloc.endswith(":443")):
+        netloc = netloc.rsplit(":", 1)[0]
+    return f"{scheme}://{netloc}{path}{qs}"
 
 
 def compute_request_fingerprint(
@@ -165,25 +360,41 @@ def compute_request_fingerprint(
     url: str,
     body_text: str = "",
     url_match_scope: str = "full",
+    ignore_json_paths: set[str] | None = None,
+    ignore_query_params: set[str] | None = None,
 ) -> dict[str, Any]:
     norm_method = method.upper()
-    canon_url = canonicalize_url(url, scope=url_match_scope)
+    canon_url = canonicalize_url(url, scope=url_match_scope, ignore_query_params=ignore_query_params)
 
     canon_body: Any = ""
+    parsed_json: Any = None
+    is_json = False
     model: str | None = None
     is_stream = False
 
     if body_text.strip():
         try:
-            parsed = json.loads(body_text)
-            if isinstance(parsed, dict):
-                model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
-                is_stream = bool(parsed.get("stream") is True)
-            canon_body = _strip_and_sort(_alpha_rename_tool_ids(parsed))
+            parsed_json = json.loads(body_text)
+            is_json = True
+            if isinstance(parsed_json, dict):
+                model = parsed_json.get("model") if isinstance(parsed_json.get("model"), str) else None
+                is_stream = bool(parsed_json.get("stream") is True)
+            merged_ignored = _IGNORED_JSON_PATHS | set(ignore_json_paths or set())
+            canon_body = _strip_and_sort(_alpha_rename_tool_ids(parsed_json), "", merged_ignored)
         except json.JSONDecodeError:
             canon_body = body_text
 
-    # Must match Node `JSON.stringify({ method, url, headers, body })` byte-for-byte!
+    dialect = detect_llm_dialect(url, parsed_json if is_json else None)
+    if dialect == "gemini-generate":
+        m = re.search(r"/models/([^/:?]+):(stream)?generateContent", url, re.IGNORECASE)
+        if m:
+            if m.group(1) and not model:
+                model = m.group(1)
+            if m.group(2):
+                is_stream = True
+        if "alt=sse" in url.lower():
+            is_stream = True
+
     payload_str = json.dumps(
         {
             "method": norm_method,
@@ -197,28 +408,47 @@ def compute_request_fingerprint(
     digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
     return {
         "hash": digest,
-        "dialect": "openai-chat" if canon_url.endswith("/chat/completions") else "generic-http",
+        "dialect": dialect,
         "method": norm_method,
         "canonicalUrl": canon_url,
         "model": model,
         "isStreamingRequest": is_stream,
         "canonicalHeaders": {},
         "canonicalBody": canon_body,
-        "canonicalBodyText": json.dumps(canon_body, separators=(",", ":"), ensure_ascii=False)
-        if not isinstance(canon_body, str)
-        else canon_body,
+        "canonicalBodyText": (
+            json.dumps(canon_body, separators=(",", ":"), ensure_ascii=False)
+            if not isinstance(canon_body, str)
+            else canon_body
+        ),
     }
+
+
+def _resolve_status_phrase(status: int, explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    try:
+        return http.HTTPStatus(status).phrase
+    except ValueError:
+        return "OK"
 
 
 class _ReplayedHttpResponse(io.BytesIO):
     """`urllib.request` response-compatible file-like object for offline replay."""
 
-    def __init__(self, body_bytes: bytes, status: int, headers: dict[str, str], url: str) -> None:
+    def __init__(
+        self,
+        body_bytes: bytes,
+        status: int,
+        headers: dict[str, str],
+        url: str,
+        status_text: str | None = None,
+    ) -> None:
         super().__init__(body_bytes)
+        phrase = _resolve_status_phrase(status, status_text)
         self.status = status
         self.code = status
-        self.msg = 'OK'
-        self.reason = 'OK'
+        self.msg = phrase
+        self.reason = phrase
         self.url = url
         msg = Message()
         for k, v in headers.items():
@@ -257,6 +487,22 @@ class _AgentVcrUrllibHandler(urllib.request.BaseHandler):
         return self.cassette.execute_urllib(req, method, url, hdrs, body_text, self.real_opener)
 
 
+def _is_binary_content_type(ct: str) -> bool:
+    lower = ct.lower()
+    return any(
+        tok in lower
+        for tok in (
+            "octet-stream",
+            "image/",
+            "audio/",
+            "video/",
+            "protobuf",
+            "application/pdf",
+            "application/zip",
+        )
+    )
+
+
 class AgentVcrCassette:
     """Reads and writes `.agentvcr.json` v1 cassettes identically to Node `AgentVcrSession`."""
 
@@ -291,15 +537,31 @@ class AgentVcrCassette:
         else:
             with open(self.cassette_path, "r", encoding="utf-8") as f:
                 self.doc = json.load(f)
+            if self.doc.get("schemaVersion") != "agentvcr/v1":
+                raise ValueError(f"Unsupported AgentVCR schemaVersion in {self.cassette_path}")
+
+    def _item_matches(self, idx: int, item: dict[str, Any], fp_hash: str) -> bool:
+        if item.get("fingerprint", {}).get("hash") == fp_hash:
+            return True
+        if self.url_match_scope == "full":
+            return False
+        req = item.get("request", {})
+        recomputed = compute_request_fingerprint(
+            method=str(req.get("method", "GET")),
+            url=str(req.get("url", "http://localhost/")),
+            body_text=str(req.get("bodyText", "")),
+            url_match_scope=self.url_match_scope,
+        )["hash"]
+        return recomputed == fp_hash
 
     def find_match(self, fp_hash: str) -> dict[str, Any] | None:
         interactions: list[dict[str, Any]] = self.doc.get("httpInteractions", [])
         for idx, item in enumerate(interactions):
-            if item.get("fingerprint", {}).get("hash") == fp_hash and idx not in self._consumed:
+            if idx not in self._consumed and self._item_matches(idx, item, fp_hash):
                 self._consumed.add(idx)
                 return item
-        for item in interactions:
-            if item.get("fingerprint", {}).get("hash") == fp_hash:
+        for idx, item in enumerate(interactions):
+            if self._item_matches(idx, item, fp_hash):
                 return item
         return None
 
@@ -312,6 +574,9 @@ class AgentVcrCassette:
         body_text: str,
         real_opener: urllib.request.OpenerDirector,
     ) -> Any:
+        if self.mode == "passthrough":
+            return real_opener.open(req, timeout=30)
+
         fp = compute_request_fingerprint(
             method=method,
             url=url,
@@ -327,58 +592,107 @@ class AgentVcrCassette:
             if hit is not None:
                 resp = hit["response"]
                 if hit["kind"] == "http-stream" and resp.get("chunks"):
-                    joined = "".join(c["data"] for c in resp["chunks"])
-                    raw = joined.encode("utf-8")
+                    parts: list[bytes] = []
+                    for c in resp["chunks"]:
+                        if c.get("encoding") == "base64":
+                            parts.append(base64.b64decode(c.get("data") or ""))
+                        else:
+                            parts.append((c.get("data") or "").encode("utf-8"))
+                    raw = b"".join(parts)
+                elif resp.get("bodyEncoding") == "base64":
+                    raw = base64.b64decode(resp.get("bodyText") or "")
                 else:
                     raw = (resp.get("bodyText") or "").encode("utf-8")
-                return _ReplayedHttpResponse(raw, int(resp["status"]), resp.get("headers", {}), url)
+                return _ReplayedHttpResponse(
+                    raw,
+                    int(resp["status"]),
+                    resp.get("headers", {}),
+                    url,
+                    status_text=resp.get("statusText"),
+                )
 
             if self.mode == "replay" or (self.mode == "auto" and os.path.exists(self.cassette_path)):
                 raise RuntimeError(
                     f"[AgentVCR Python] Strict replay miss for {method} {fp['canonicalUrl']} (hash={fp['hash'][:16]})"
                 )
 
-        with real_opener.open(req, timeout=30) as live_resp:
-            raw_bytes = live_resp.read()
-            status = int(getattr(live_resp, "status", 200))
-            resp_hdrs = {k.lower(): v for k, v in live_resp.headers.items()}
+        import urllib.error
+
+        try:
+            with real_opener.open(req, timeout=30) as live_resp:
+                raw_bytes = live_resp.read()
+                status = int(getattr(live_resp, "status", 200))
+                status_text = _resolve_status_phrase(status, getattr(live_resp, "reason", None))
+                resp_hdrs = {
+                    k.lower(): v
+                    for k, v in live_resp.headers.items()
+                    if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+                }
+        except urllib.error.HTTPError as http_err:
+            raw_bytes = http_err.read()
+            status = int(http_err.code)
+            status_text = _resolve_status_phrase(status, getattr(http_err, "reason", None))
+            resp_hdrs = {
+                k.lower(): v
+                for k, v in (http_err.headers.items() if http_err.headers else [])
+                if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+            }
 
         ct = resp_hdrs.get("content-type", "")
-        decoded = self.scrubber.scrub_text(raw_bytes.decode("utf-8", errors="replace"))
-        is_sse = "text/event-stream" in ct.lower()
+        is_sse = "text/event-stream" in ct.lower() or "ndjson" in ct.lower() or "jsonl" in ct.lower()
+        is_binary = _is_binary_content_type(ct)
+
+        scrubbed_fp = {
+            **fp,
+            "canonicalUrl": self.scrubber.scrub_url(fp["canonicalUrl"]),
+            "canonicalBody": self.scrubber.scrub_json_value(fp["canonicalBody"]),
+            "canonicalBodyText": self.scrubber.scrub_text(fp["canonicalBodyText"]),
+        }
+
+        if is_sse:
+            decoded = self.scrubber.scrub_text(raw_bytes.decode("utf-8", errors="replace"))
+            body_fields: dict[str, Any] = {
+                "chunks": [{"offsetMs": 1.0, "encoding": "utf8", "data": decoded}]
+            }
+        elif is_binary:
+            body_fields = {
+                "bodyEncoding": "base64",
+                "bodyText": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+        else:
+            decoded = self.scrubber.scrub_text(raw_bytes.decode("utf-8", errors="replace"))
+            body_fields = {"bodyEncoding": "utf8", "bodyText": decoded}
 
         entry_id = f"http_{len(self.doc['httpInteractions']) + 1:03d}"
         entry: dict[str, Any] = {
             "id": entry_id,
             "kind": "http-stream" if is_sse else "http-unary",
             "recordedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "fingerprint": fp,
+            "fingerprint": scrubbed_fp,
             "request": {
-                "method": method,
-                "url": url,
+                "method": method.upper(),
+                "url": self.scrubber.scrub_url(url),
                 "headers": self.scrubber.scrub_headers(headers),
                 "bodyText": self.scrubber.scrub_text(body_text),
             },
             "response": {
                 "status": status,
-                "statusText": "OK",
+                "statusText": status_text,
                 "headers": self.scrubber.scrub_headers(resp_hdrs),
                 "latencyMs": 1.0,
-                **(
-                    {"chunks": [{"offsetMs": 1.0, "encoding": "utf8", "data": decoded}]}
-                    if is_sse
-                    else {"bodyEncoding": "utf8", "bodyText": decoded}
-                ),
+                **body_fields,
             },
         }
         self.doc["httpInteractions"].append(entry)
         self.dirty = True
-        return _ReplayedHttpResponse(raw_bytes, status, resp_hdrs, url)
+        return _ReplayedHttpResponse(raw_bytes, status, resp_hdrs, url, status_text=status_text)
 
     def save(self) -> None:
         if not self.dirty:
             return
-        os.makedirs(os.path.dirname(self.cassette_path), exist_ok=True)
+        parent = os.path.dirname(self.cassette_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.doc["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with open(self.cassette_path, "w", encoding="utf-8") as f:
             json.dump(self.doc, f, indent=2)
@@ -392,13 +706,15 @@ def use_cassette(
     *,
     mode: str | None = None,
     url_match_scope: str = "full",
+    scrub: bool = True,
 ) -> Iterator[AgentVcrCassette]:
-    cas = AgentVcrCassette(cassette_path, mode=mode, url_match_scope=url_match_scope)
-    real_opener = urllib.request.build_opener()
+    cas = AgentVcrCassette(cassette_path, mode=mode, url_match_scope=url_match_scope, scrub=scrub)
+    previous_opener = getattr(urllib.request, "_opener", None)
+    real_opener = previous_opener if previous_opener is not None else urllib.request.build_opener()
     vcr_opener = urllib.request.build_opener(_AgentVcrUrllibHandler(cas, real_opener))
     urllib.request.install_opener(vcr_opener)
     try:
         yield cas
     finally:
-        urllib.request.install_opener(real_opener)
+        urllib.request.install_opener(previous_opener)  # type: ignore[arg-type]
         cas.save()

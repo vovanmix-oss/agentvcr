@@ -9,14 +9,7 @@ import type {
 
 /**
  * Provider-aware Semantic Request Canonicalizer & Pinpoint Drift Diff Engine.
- *
- * Solves the two root reasons classic HTTP VCRs (`pollyjs`, `nock`) break on AI agents:
- * 1. Volatile transport & SDK metadata (`x-stainless-*`, `x-request-id`, `traceparent`,
- *    `idempotency-key`, `mcp-session-id`, `metadata.trace_id`, dynamic query API keys).
- * 2. Multi-turn ephemeral tool-call IDs (`call_abc123`, `toolu_01XYZ`): when Turn 1 is
- *    replayed or re-generated, synthetic IDs inside Turn 2's `messages` history must be
- *    alpha-renamed deterministically (`$TOOL_CALL_0`, `$TOOL_CALL_1`) in order of first
- *    appearance so multi-step agent loops match reliably across runs!
+ * Byte-for-byte compatible with the AgentVCR Python SDK (`python/agentvcr/cassette.py`).
  */
 
 const DEFAULT_IGNORED_QUERY_PARAMS = new Set([
@@ -40,10 +33,23 @@ const DEFAULT_IGNORED_JSON_PATHS = new Set([
   'prompt_cache_key',
 ]);
 
+function defineSafeProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function compareCodePointOrder(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function detectLlmDialect(urlStr: string, parsedBody: unknown): LlmProviderDialect {
   let pathname = urlStr;
   try {
-    pathname = new URL(urlStr).pathname;
+    pathname = new URL(urlStr, 'http://agentvcr.local').pathname;
   } catch {
     // keep raw path
   }
@@ -77,8 +83,11 @@ export function canonicalizeUrl(rawUrl: string, options: CanonicalizerOptions = 
     ...(options.ignoreQueryParams ?? []).map((p) => p.toLowerCase()),
   ]);
 
+  const trimmed = rawUrl.trim();
+  const isRelative = trimmed.startsWith('/');
+
   try {
-    const u = new URL(rawUrl);
+    const u = isRelative ? new URL(trimmed, 'http://agentvcr.local') : new URL(trimmed);
     if (scope === 'pathname-only') {
       return u.pathname;
     }
@@ -88,21 +97,25 @@ export function canonicalizeUrl(rawUrl: string, options: CanonicalizerOptions = 
         pairs.push([k, v]);
       }
     }
-    pairs.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    // Sort strictly by raw Unicode code-unit order (matches Python tuple sort byte-for-byte!)
+    pairs.sort((a, b) =>
+      a[0] === b[0] ? compareCodePointOrder(a[1], b[1]) : compareCodePointOrder(a[0], b[0]),
+    );
     const qs =
       pairs.length > 0
-        ? '?' +
-          pairs
-            .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-            .join('&')
+        ? '?' + pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
         : '';
 
-    if (scope === 'pathname-and-query') {
+    if (scope === 'pathname-and-query' || isRelative) {
       return `${u.pathname}${qs}`;
     }
     return `${u.protocol}//${u.host.toLowerCase()}${u.pathname}${qs}`;
   } catch {
-    return rawUrl.trim();
+    if (scope === 'pathname-only') {
+      const qIdx = trimmed.indexOf('?');
+      return qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    }
+    return trimmed;
   }
 }
 
@@ -145,7 +158,7 @@ function alphaRenameToolCallIds(root: unknown): unknown {
         typeof v === 'string' &&
         v.length > 0
       ) {
-        out[k] = mapId(v);
+        defineSafeProp(out, k, mapId(v));
       } else if (
         k === 'id' &&
         typeof v === 'string' &&
@@ -155,15 +168,21 @@ function alphaRenameToolCallIds(root: unknown): unknown {
           v.startsWith('call_') ||
           v.startsWith('toolu_'))
       ) {
-        out[k] = mapId(v);
+        defineSafeProp(out, k, mapId(v));
       } else {
-        out[k] = transform(v);
+        defineSafeProp(out, k, transform(v));
       }
     }
     return out;
   };
 
   return transform(root);
+}
+
+function isIgnoredJsonPath(fullPath: string, key: string, ignoredPaths: Set<string>): boolean {
+  if (ignoredPaths.has(fullPath)) return true;
+  if (ignoredPaths.has(`*.${key}`)) return true;
+  return false;
 }
 
 function stripAndSortJson(
@@ -175,22 +194,23 @@ function stripAndSortJson(
   if (typeof node === 'string') {
     return applyVolatileTextPatterns(node, volatilePatterns);
   }
+  if (typeof node === 'number') {
+    return Object.is(node, -0) ? 0 : node;
+  }
   if (node === null || typeof node !== 'object') {
     return node;
   }
   if (Array.isArray(node)) {
-    return node.map((item) =>
-      stripAndSortJson(item, pathPrefix, ignoredPaths, volatilePatterns),
-    );
+    return node.map((item) => stripAndSortJson(item, pathPrefix, ignoredPaths, volatilePatterns));
   }
 
   const rec = node as Record<string, unknown>;
-  const sortedKeys = Object.keys(rec).sort();
+  const sortedKeys = Object.keys(rec).sort(compareCodePointOrder);
   const out: Record<string, unknown> = {};
 
   for (const key of sortedKeys) {
     const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
-    if (ignoredPaths.has(fullPath) || ignoredPaths.has(key)) {
+    if (isIgnoredJsonPath(fullPath, key, ignoredPaths)) {
       continue;
     }
     // Strip JSON-RPC volatile top-level `id` when matching MCP requests semantically
@@ -199,7 +219,7 @@ function stripAndSortJson(
     }
     const val = rec[key];
     if (val === undefined) continue;
-    out[key] = stripAndSortJson(val, fullPath, ignoredPaths, volatilePatterns);
+    defineSafeProp(out, key, stripAndSortJson(val, fullPath, ignoredPaths, volatilePatterns));
   }
   return out;
 }
@@ -242,13 +262,13 @@ export function computeRequestFingerprint(
 
   const canonicalHeaders: Record<string, string> = {};
   if (options.matchHeaders && options.matchHeaders.length > 0 && input.headers) {
-    const lowerMap: Record<string, string> = {};
+    const lowerMap: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [hk, hv] of Object.entries(input.headers)) {
       lowerMap[hk.toLowerCase()] = hv.trim();
     }
-    for (const wanted of [...options.matchHeaders].map((h) => h.toLowerCase()).sort()) {
+    for (const wanted of [...options.matchHeaders].map((h) => h.toLowerCase()).sort(compareCodePointOrder)) {
       if (lowerMap[wanted] !== undefined) {
-        canonicalHeaders[wanted] = lowerMap[wanted]!;
+        defineSafeProp(canonicalHeaders, wanted, lowerMap[wanted]!);
       }
     }
   }
@@ -272,10 +292,7 @@ export function computeRequestFingerprint(
     isJson ? parsedBody : undefined,
   );
 
-  const ignoredPaths = new Set([
-    ...DEFAULT_IGNORED_JSON_PATHS,
-    ...(options.ignoreJsonPaths ?? []),
-  ]);
+  const ignoredPaths = new Set([...DEFAULT_IGNORED_JSON_PATHS, ...(options.ignoreJsonPaths ?? [])]);
 
   let canonicalBody: unknown = '';
   let canonicalBodyText = '';
@@ -283,12 +300,7 @@ export function computeRequestFingerprint(
   if (isJson) {
     const idNormalized =
       options.normalizeToolCallIds ?? true ? alphaRenameToolCallIds(parsedBody) : parsedBody;
-    canonicalBody = stripAndSortJson(
-      idNormalized,
-      '',
-      ignoredPaths,
-      options.volatileTextPatterns,
-    );
+    canonicalBody = stripAndSortJson(idNormalized, '', ignoredPaths, options.volatileTextPatterns);
     canonicalBodyText = JSON.stringify(canonicalBody);
   } else if (typeof parsedBody === 'string') {
     canonicalBody = parsedBody;
@@ -342,9 +354,7 @@ function collectJsonDiffs(
 
   if (Array.isArray(expected) && Array.isArray(actual)) {
     if (expected.length !== actual.length) {
-      diffs.push(
-        `${pathStr || 'body'}.length: recorded ${expected.length} != actual ${actual.length}`,
-      );
+      diffs.push(`${pathStr || 'body'}.length: recorded ${expected.length} != actual ${actual.length}`);
     }
     const len = Math.min(expected.length, actual.length);
     for (let i = 0; i < len; i++) {
@@ -356,13 +366,13 @@ function collectJsonDiffs(
 
   const expObj = expected as Record<string, unknown>;
   const actObj = actual as Record<string, unknown>;
-  const allKeys = [...new Set([...Object.keys(expObj), ...Object.keys(actObj)])].sort();
+  const allKeys = [...new Set([...Object.keys(expObj), ...Object.keys(actObj)])].sort(compareCodePointOrder);
 
   for (const k of allKeys) {
     const subPath = pathStr ? `${pathStr}.${k}` : k;
-    if (!(k in expObj)) {
+    if (!Object.hasOwn(expObj, k)) {
       diffs.push(`${subPath}: added in live request (${JSON.stringify(actObj[k])?.slice(0, 60)})`);
-    } else if (!(k in actObj)) {
+    } else if (!Object.hasOwn(actObj, k)) {
       diffs.push(`${subPath}: missing in live request (recorded ${JSON.stringify(expObj[k])?.slice(0, 60)})`);
     } else {
       collectJsonDiffs(expObj[k], actObj[k], subPath, diffs, maxDiffs);

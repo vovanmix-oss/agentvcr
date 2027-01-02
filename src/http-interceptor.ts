@@ -50,6 +50,21 @@ import type {
  *    transparently across multi-step sessions.
  */
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function isBinaryContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.includes('octet-stream') ||
+    lower.includes('image/') ||
+    lower.includes('audio/') ||
+    lower.includes('video/') ||
+    lower.includes('protobuf') ||
+    lower.includes('application/pdf') ||
+    lower.includes('application/zip')
+  );
+}
+
 export function createEmptyCassette(name: string): AgentVcrCassetteFile {
   const now = new Date().toISOString();
   return {
@@ -73,9 +88,15 @@ export function loadCassetteFile(filePath: string): AgentVcrCassetteFile {
   return parsed;
 }
 
-export function saveCassetteFile(filePath: string, cassette: AgentVcrCassetteFile): void {
+export function saveCassetteFile(
+  filePath: string,
+  cassette: AgentVcrCassetteFile,
+  options?: { touchUpdatedAt?: boolean },
+): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  cassette.updatedAt = new Date().toISOString();
+  if (options?.touchUpdatedAt || !cassette.updatedAt) {
+    cassette.updatedAt = new Date().toISOString();
+  }
   writeFileSync(filePath, JSON.stringify(cassette, null, 2) + '\n', 'utf8');
 }
 
@@ -92,7 +113,9 @@ function headersToRecord(headers?: FetchHeadersLike): Record<string, string> {
   if (Array.isArray(headers)) {
     for (const item of headers) {
       if (Array.isArray(item) && item.length >= 2) {
-        out[String(item[0]).toLowerCase()] = String(item[1]);
+        const k = String(item[0]).toLowerCase();
+        const v = String(item[1]);
+        out[k] = out[k] ? `${out[k]}, ${v}` : v;
       }
     }
     return out;
@@ -187,6 +210,7 @@ export class AgentVcrSession {
 
   private readonly consumedIndices = new Set<number>();
   private readonly pendingStreams = new Set<Promise<void>>();
+  private nextHttpSeq = 1;
   private dirty = false;
   private active = false;
 
@@ -219,6 +243,7 @@ export class AgentVcrSession {
     } else {
       this.cassette = loadCassetteFile(this.cassettePath);
     }
+    this.nextHttpSeq = this.cassette.httpInteractions.length + 1;
   }
 
   get stats(): {
@@ -284,7 +309,7 @@ export class AgentVcrSession {
     }
 
     if (this.dirty) {
-      saveCassetteFile(this.cassettePath, this.cassette);
+      saveCassetteFile(this.cassettePath, this.cassette, { touchUpdatedAt: true });
       this.dirty = false;
     }
 
@@ -317,11 +342,32 @@ export class AgentVcrSession {
     }
   }
 
+  private readonly recomputedHashes = new WeakMap<RecordedHttpInteraction, string>();
+
+  private entryMatchesHash(entry: RecordedHttpInteraction, hash: string): boolean {
+    if (entry.fingerprint.hash === hash) return true;
+    if (!this.options.canonicalizer) return false;
+    let recomputed = this.recomputedHashes.get(entry);
+    if (!recomputed) {
+      recomputed = computeRequestFingerprint(
+        {
+          method: entry.request.method,
+          url: entry.request.url,
+          headers: entry.request.headers,
+          bodyText: entry.request.bodyText,
+        },
+        this.options.canonicalizer,
+      ).hash;
+      this.recomputedHashes.set(entry, recomputed);
+    }
+    return recomputed === hash;
+  }
+
   private findMatchingInteraction(hash: string): RecordedHttpInteraction | null {
     // 1. Prefer first unconsumed interaction with matching canonical hash (supports sequential multi-call identical prompts!)
     for (let i = 0; i < this.cassette.httpInteractions.length; i++) {
       const entry = this.cassette.httpInteractions[i]!;
-      if (entry.fingerprint.hash === hash && !this.consumedIndices.has(i)) {
+      if (!this.consumedIndices.has(i) && this.entryMatchesHash(entry, hash)) {
         this.consumedIndices.add(i);
         return entry;
       }
@@ -330,7 +376,7 @@ export class AgentVcrSession {
     if (this.options.allowSequentialDuplicates ?? true) {
       for (let i = 0; i < this.cassette.httpInteractions.length; i++) {
         const entry = this.cassette.httpInteractions[i]!;
-        if (entry.fingerprint.hash === hash) {
+        if (this.entryMatchesHash(entry, hash)) {
           return entry;
         }
       }
@@ -427,7 +473,7 @@ export class AgentVcrSession {
       canonicalBodyText: this.scrubber.scrubText(fp.canonicalBodyText),
     };
 
-    const entryId = `http_${String(this.cassette.httpInteractions.length + 1).padStart(3, '0')}`;
+    const entryId = `http_${String(this.nextHttpSeq++).padStart(3, '0')}`;
 
     if (isStream && liveResp.body) {
       let resolveDone!: () => void;
@@ -436,7 +482,11 @@ export class AgentVcrSession {
       });
       this.pendingStreams.add(donePromise);
 
-      const teedBody = teeAndCaptureWebStream(liveResp.body, performance.now(), (rawChunks) => {
+      const streamIsBinary = isBinaryContentType(contentType);
+      const teedBody = teeAndCaptureWebStream(
+        liveResp.body,
+        performance.now(),
+        (rawChunks) => {
         try {
           const scrubbedChunks = this.scrubber.scrubStreamChunks(rawChunks);
           const reconstructed = reconstructStreamSummary(
@@ -466,9 +516,11 @@ export class AgentVcrSession {
           this.pendingStreams.delete(donePromise);
           resolveDone();
         }
-      });
+      },
+        { binary: streamIsBinary },
+      );
 
-      return new Response(teedBody, {
+      return new Response(NULL_BODY_STATUSES.has(liveResp.status) ? null : teedBody, {
         status: liveResp.status,
         statusText: liveResp.statusText,
         headers: respHeaders,
@@ -477,11 +529,7 @@ export class AgentVcrSession {
 
     // Unary response
     const rawBuf = Buffer.from(await liveResp.arrayBuffer());
-    const isBinary =
-      contentType.includes('octet-stream') ||
-      contentType.includes('image/') ||
-      contentType.includes('audio/') ||
-      contentType.includes('protobuf');
+    const isBinary = isBinaryContentType(contentType);
 
     const bodyEncoding: 'utf8' | 'base64' = isBinary ? 'base64' : 'utf8';
     const bodyText = isBinary
@@ -506,7 +554,7 @@ export class AgentVcrSession {
     this.cassette.httpInteractions.push(entry);
     this.dirty = true;
 
-    return new Response(rawBuf, {
+    return new Response(NULL_BODY_STATUSES.has(liveResp.status) ? null : rawBuf, {
       status: liveResp.status,
       statusText: liveResp.statusText,
       headers: respHeaders,
@@ -528,6 +576,14 @@ export class AgentVcrSession {
   ): Response {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
+
+    if (NULL_BODY_STATUSES.has(hit.response.status)) {
+      return new Response(null, {
+        status: hit.response.status,
+        statusText: hit.response.statusText,
+        headers: hit.response.headers,
+      });
     }
 
     if (hit.kind === 'http-stream' && hit.response.chunks) {
@@ -592,11 +648,18 @@ export class AgentVcrSession {
           options = urlOrOpts;
           callback = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const proto = options.protocol ?? defaultProtocol;
-          const host = options.hostname ?? options.host ?? 'localhost';
-          const portPart =
-            options.port && !String(host).includes(':') ? `:${options.port}` : '';
+          const rawHost = String(options.hostname ?? options.host ?? 'localhost');
+          const isUnbracketedIpv6 =
+            rawHost.includes(':') &&
+            !rawHost.startsWith('[') &&
+            (options.hostname !== undefined || rawHost.indexOf(':') !== rawHost.lastIndexOf(':'));
+          const formattedHost = isUnbracketedIpv6 ? `[${rawHost}]` : rawHost;
+          const hasEmbeddedPort =
+            !isUnbracketedIpv6 &&
+            (formattedHost.startsWith('[') ? /\]:\d+$/.test(formattedHost) : formattedHost.includes(':'));
+          const portPart = options.port && !hasEmbeddedPort ? `:${options.port}` : '';
           const pathPart = options.path ?? '/';
-          targetUrl = new URL(`${proto}//${host}${portPart}${pathPart}`);
+          targetUrl = new URL(`${proto}//${formattedHost}${portPart}${pathPart}`);
         }
 
         if (this.shouldPassthroughHost(targetUrl.toString())) {
@@ -795,10 +858,13 @@ export class AgentVcrProxyServer {
   constructor(options: {
     targetOrigin: string;
     cassettePath: string;
+    cassettesRootDir?: string;
     mode?: VcrMode;
     replayPacing?: ReplayPacing;
     host?: string;
     port?: number;
+    canonicalizer?: AgentVcrSessionOptions['canonicalizer'];
+    scrubber?: AgentVcrSessionOptions['scrubber'];
   }) {
     this.targetOrigin = options.targetOrigin.replace(/\/+$/, '');
     this.host = options.host ?? '127.0.0.1';
@@ -806,14 +872,16 @@ export class AgentVcrProxyServer {
     this.realFetch = globalThis.fetch;
     this.session = new AgentVcrSession({
       cassettePath: options.cassettePath,
+      ...(options.cassettesRootDir ? { cassettesRootDir: options.cassettesRootDir } : {}),
       mode: options.mode ?? 'auto',
       replayPacing: options.replayPacing ?? 'instant',
       interceptFetch: false,
       interceptNodeHttp: false,
       canonicalizer: {
-        // Match pathname & query so replaying against a different upstream port or host works seamlessly!
         urlMatchScope: 'pathname-and-query',
+        ...options.canonicalizer,
       },
+      ...(options.scrubber ? { scrubber: options.scrubber } : {}),
     });
   }
 
@@ -875,6 +943,13 @@ export class AgentVcrProxyServer {
         delete hdrs[hop];
       }
 
+      const abortCtrl = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          abortCtrl.abort();
+        }
+      });
+
       const vcrResp = await this.session.executeHttp(
         {
           method: (req.method ?? 'GET').toUpperCase(),
@@ -882,7 +957,7 @@ export class AgentVcrProxyServer {
           headers: hdrs,
           bodyText: bodyBuf.toString('utf8'),
           bodyBytes: bodyBuf.length > 0 ? new Uint8Array(bodyBuf) : null,
-          signal: null,
+          signal: abortCtrl.signal,
         },
         this.realFetch,
       );

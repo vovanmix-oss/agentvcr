@@ -35,6 +35,10 @@ import type {
  *      `agentvcr` in CI with zero code changes!
  */
 
+function rpcIdKey(id: string | number): string {
+  return `${typeof id}:${String(id)}`;
+}
+
 function stableSortParams(val: unknown): unknown {
   if (val === null || typeof val !== 'object') return val;
   if (Array.isArray(val)) return val.map(stableSortParams);
@@ -42,7 +46,12 @@ function stableSortParams(val: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(rec).sort()) {
     if (rec[k] !== undefined) {
-      out[k] = stableSortParams(rec[k]);
+      Object.defineProperty(out, k, {
+        value: stableSortParams(rec[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
   return out;
@@ -52,13 +61,12 @@ export function computeMcpParamsHash(method: string, params: unknown): {
   canonicalParams: unknown;
   hash: string;
 } {
-  // For `initialize`, ignore minor clientInfo.version bumps so SDK upgrades don't break cassettes
+  // For `initialize`, strip volatile clientInfo & protocolVersion handshake metadata so SDK upgrades & cross-client replay match cleanly while preserving capabilities
   let normalizedInput = params;
-  if (method === 'initialize' && params && typeof params === 'object') {
+  if (method === 'initialize' && params && typeof params === 'object' && !Array.isArray(params)) {
     const clone = { ...(params as Record<string, unknown>) };
-    if (clone.clientInfo && typeof clone.clientInfo === 'object') {
-      clone.clientInfo = { name: (clone.clientInfo as Record<string, unknown>).name ?? 'mcp-client' };
-    }
+    delete clone.clientInfo;
+    delete clone.protocolVersion;
     normalizedInput = clone;
   }
   const canonicalParams = stableSortParams(normalizedInput ?? {});
@@ -89,6 +97,7 @@ export class McpStdioVcr {
   private readonly shouldRecordLive: boolean;
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private childSpawnError: Error | null = null;
   private dirty = false;
   private readonly consumedExchangeIndices = new Set<number>();
 
@@ -148,12 +157,39 @@ export class McpStdioVcr {
       );
     }
 
+    this.childSpawnError = null;
     const proc = spawn(this.options.command, this.options.args ?? [], {
       cwd: this.options.cwd,
       env: { ...process.env, ...this.options.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = proc;
+    // Drain stderr continuously so verbose MCP servers never deadlock on 64KB OS pipe buffers
+    proc.stderr.resume();
+
+    proc.on('error', (err) => {
+      this.childSpawnError = err;
+      if (this.child === proc) {
+        this.child = null;
+      }
+      for (const [, waiter] of this.inflightLive) {
+        waiter.reject(err);
+      }
+      this.inflightLive.clear();
+    });
+
+    await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      const onSpawn = () => {
+        proc.removeListener('error', onErr);
+        resolveSpawn();
+      };
+      const onErr = (err: Error) => {
+        proc.removeListener('spawn', onSpawn);
+        rejectSpawn(err);
+      };
+      proc.once('spawn', onSpawn);
+      proc.once('error', onErr);
+    });
 
     const rl = createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
@@ -181,7 +217,7 @@ export class McpStdioVcr {
         return;
       }
 
-      const key = String(msg.id);
+      const key = rpcIdKey(msg.id);
       const pending = this.inflightLive.get(key);
       if (!pending) return;
       this.inflightLive.delete(key);
@@ -314,7 +350,10 @@ export class McpStdioVcr {
       return null;
     }
 
-    const idKey = String(msg.id);
+    if (this.childSpawnError) {
+      throw this.childSpawnError;
+    }
+    const idKey = rpcIdKey(msg.id);
     return new Promise<McpJsonRpcMessage>((resolveResp, rejectResp) => {
       this.inflightLive.set(idKey, {
         startedAt: performance.now(),
@@ -377,7 +416,7 @@ export class McpStdioVcr {
     }
 
     if (this.dirty) {
-      saveCassetteFile(this.cassettePath, this.cassette);
+      saveCassetteFile(this.cassettePath, this.cassette, { touchUpdatedAt: true });
       this.dirty = false;
     }
   }
@@ -388,16 +427,21 @@ export class McpStdioVcr {
  * Any MCP client (`StdioClientTransport`, Claude Code `.mcp.json`, Vitest) can launch this
  * command directly and receive deterministic JSON-RPC 2.0 responses over stdin/stdout!
  */
-export async function runMcpStdioReplayServer(cassettePath: string): Promise<number> {
+export async function runMcpStdioReplayServer(
+  cassettePath: string,
+  io?: { input?: NodeJS.ReadableStream; output?: Pick<NodeJS.WritableStream, 'write'> },
+): Promise<number> {
+  const input = io?.input ?? process.stdin;
+  const output = io?.output ?? process.stdout;
   const vcr = new McpStdioVcr({
     cassettePath,
     mode: 'replay',
     onNotification: (notif) => {
-      process.stdout.write(JSON.stringify(notif) + '\n');
+      output.write(JSON.stringify(notif) + '\n');
     },
   });
 
-  const rl = createInterface({ input: process.stdin, terminal: false });
+  const rl = createInterface({ input, terminal: false });
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -410,7 +454,7 @@ export async function runMcpStdioReplayServer(cassettePath: string): Promise<num
     try {
       const resp = await vcr.sendMessage(msg);
       if (resp) {
-        process.stdout.write(JSON.stringify(resp) + '\n');
+        output.write(JSON.stringify(resp) + '\n');
       }
     } catch (err) {
       if (msg.id !== undefined && msg.id !== null) {
@@ -422,7 +466,7 @@ export async function runMcpStdioReplayServer(cassettePath: string): Promise<num
             message: err instanceof Error ? err.message : String(err),
           },
         };
-        process.stdout.write(JSON.stringify(errResp) + '\n');
+        output.write(JSON.stringify(errResp) + '\n');
       }
     }
   }

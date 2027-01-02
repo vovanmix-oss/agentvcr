@@ -3,7 +3,9 @@
 from .cassette import (
     AgentVcrCassette,
     CassetteScrubber,
+    canonicalize_url,
     compute_request_fingerprint,
+    detect_llm_dialect,
     sanitize_recording_slug,
     use_cassette,
 )
@@ -14,7 +16,9 @@ __all__ = [
     "__version__",
     "AgentVcrCassette",
     "CassetteScrubber",
+    "canonicalize_url",
     "compute_request_fingerprint",
+    "detect_llm_dialect",
     "sanitize_recording_slug",
     "use_cassette",
 ]

@@ -83,7 +83,8 @@ export function reconstructStreamSummary(
       : 0;
 
   const isSse =
-    contentType.toLowerCase().includes('text/event-stream') || fullText.includes('data: ');
+    contentType.toLowerCase().includes('text/event-stream') ||
+    /(?:^|\r?\n)(?:event|data):\s/.test(fullText);
   const protocol: ReconstructedStreamSummary['protocol'] = isSse
     ? 'sse'
     : contentType.toLowerCase().includes('ndjson') || contentType.toLowerCase().includes('jsonl')
@@ -307,7 +308,9 @@ export function teeAndCaptureWebStream(
   liveStream: ReadableStream<Uint8Array>,
   startedAtPerfMs: number,
   onComplete: (chunks: StreamChunkFrame[]) => void,
+  options?: { binary?: boolean },
 ): ReadableStream<Uint8Array> {
+  const isBinary = options?.binary ?? false;
   const reader = liveStream.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const frames: StreamChunkFrame[] = [];
@@ -317,9 +320,11 @@ export function teeAndCaptureWebStream(
   const finalize = () => {
     if (finalized) return;
     finalized = true;
-    const tail = decoder.decode();
-    if (tail.length > 0) {
-      frames.push({ offsetMs: 0, encoding: 'utf8', data: tail });
+    if (!isBinary) {
+      const tail = decoder.decode();
+      if (tail.length > 0) {
+        frames.push({ offsetMs: 0, encoding: 'utf8', data: tail });
+      }
     }
     onComplete(frames);
   };
@@ -337,15 +342,23 @@ export function teeAndCaptureWebStream(
         const offsetMs = Math.max(0, Math.round((now - lastTick) * 100) / 100);
         lastTick = now;
 
-        const decodedText = decoder.decode(value, { stream: true });
-        if (decodedText.length > 0) {
-          frames.push({
-            offsetMs,
-            encoding: 'utf8',
-            data: decodedText,
-          });
-        } else if (value.byteLength > 0) {
-          // Multi-byte UTF-8 partial sequence buffered in TextDecoder; emit 0-len marker if final
+        if (isBinary) {
+          if (value.byteLength > 0) {
+            frames.push({
+              offsetMs,
+              encoding: 'base64',
+              data: Buffer.from(value).toString('base64'),
+            });
+          }
+        } else {
+          const decodedText = decoder.decode(value, { stream: true });
+          if (decodedText.length > 0) {
+            frames.push({
+              offsetMs,
+              encoding: 'utf8',
+              data: decodedText,
+            });
+          }
         }
         controller.enqueue(value);
       } catch (err) {
