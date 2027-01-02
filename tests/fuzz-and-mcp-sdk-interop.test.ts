@@ -1239,7 +1239,7 @@ rl.on('line', (line) => {
 
         // Exercise Request/URL/Uint8Array/ArrayBuffer/DataView fetch inputs, idempotent start/stop, passthrough mode, options-object http.request, proxy POST & CLI proxy SIGINT
         const extraCas = join(tmp, 'extra.agentvcr.json');
-        const sess = new AgentVcrSession({ cassettePath: extraCas });
+        const sess = new AgentVcrSession({ cassettePath: extraCas, mode: 'auto' });
         sess.start();
         sess.start(); // idempotent second start
         await fetch(new Request(`${upOrigin}/req-obj`, { method: 'POST', body: 'hello-req' }));
@@ -1261,7 +1261,7 @@ rl.on('line', (line) => {
         await sess.stop(); // idempotent second stop
 
         // Replay second session in auto mode + aborted replay signal
-        const autoRep = new AgentVcrSession({ cassettePath: extraCas }).start();
+        const autoRep = new AgentVcrSession({ cassettePath: extraCas, mode: 'auto' }).start();
         const rAgain1 = await fetch(new Request(`${upOrigin}/req-obj`, { method: 'POST', body: 'hello-req' }));
         expect(rAgain1.status).toBe(200);
         // Second identical call hits consumed duplicate fallback!
